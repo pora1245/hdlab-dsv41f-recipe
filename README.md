@@ -2,7 +2,7 @@
 
 From-source Docker recipe for serving **DeepSeek-V4.1-Flash** (`MXFP8` linear + `MXFP4` MoE + `Engram`) on 4x PCIe SM80+ GPUs using [HDLAB vLLM extensions](https://github.com/pora1245/hdlab-vllm-sm80).
 
-Everything in this recipe is built transparently from official public base images and readable source/patches — no prebuilt third-party container images or closed binaries are used.
+Everything in this recipe is built from official public base images and readable source/patches — no prebuilt third-party container images or closed binaries are used. By default, this recipe builds against the [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive) branch of `hdlab-vllm-sm80` so the interactive priority-exclusive lane is available via `.env` without rebuilding (pass `--build-arg HDLAB_EXTENSIONS_REF=main` if you prefer a build without the priority scheduler patch).
 
 ---
 
@@ -43,17 +43,19 @@ Total size on disk is **~476 GiB** across 48 safetensors files. Keep the directo
 
 ---
 
-## Choosing a Preset (Host RAM & PCIe Topology)
+## Choosing a Preset (Engram Mode, PCIe Topology, Priority Lane)
 
-### 1. Engram Mode (`HDLAB_ENGRAM_MODE`)
+### 1. Engram Mode (`HDLAB_ENGRAM_MODE`) — RAM, Boot Time & Throughput Tradeoffs
 
-| Host RAM | Recommended Mode | Layer 1 | Layer 14 | Typical Container RSS |
-| :--- | :--- | :--- | :--- | :---: |
-| **256+ GiB** | `ram` | Pinned RAM | Pinned RAM | ~205 GiB |
-| **128-256 GiB** | `hybrid` *(default)* | Pinned RAM | NVMe + 1 GiB/rank cache | ~113 GiB |
-| **128 GiB** | `balanced` | R2-3 RAM / R0-1 NVMe | NVMe + 2 GiB/rank cache | ~108 GiB |
-| **96-128 GiB** | `nvme-cache` | NVMe + 2 GiB/rank cache | NVMe + 2 GiB/rank cache | ~63 GiB |
-| **64 GiB** | `nvme` | Pure NVMe (`cache=0`) | Pure NVMe (`cache=0`) | ~57 GiB |
+All five modes are bit-exact (`0 ULP` parity, GSM8K `12/12` + `24/24`). Relative decode/prefill impacts below were measured across all five modes on the same 4x CMP 170HX server:
+
+| Mode | Host RAM Required | Layer 1 / Layer 14 Placement | Engram RAM (Container RSS) | Boot Time | Relative Throughput vs `ram` | Best For |
+| :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| `ram` | 256+ GiB | L1 RAM / L14 RAM (`RAM_HOST_GATHER=1`) | ~190 GiB (~205 GiB) | ~615 s | Baseline (`100%`) | Dedicated 256+ GiB servers maximizing peak throughput |
+| `hybrid` *(default)* | 128-256 GiB | L1 RAM / L14 NVMe + 1 GiB/rank cache | ~98 GiB (~113 GiB) | ~507 s (-108 s) | `c=1` ~0%, `c=32` ~-1.7% | Best default: saves **~95 GiB RAM** with near-zero decode loss |
+| `balanced` | 128 GiB | L1 R2-3 RAM, R0-1 NVMe / L14 NVMe + 2 GiB/rank cache | ~58 GiB (~108 GiB) | ~439 s (-176 s) | `c=1` ~-5%, `c=32` ~-7.7%, 32K prefill ~96% | 128 GiB hosts keeping headroom for CPU KV offload |
+| `nvme-cache` | 96-128 GiB | L1 & L14 NVMe + 2 GiB/rank cache + TP4 head interleave | ~13-22 GiB (~63 GiB) | ~429 s (-186 s) | `c=1` ~-6%, `c=32` ~-9.6% | Low-RAM servers; head interleaving equalizes miss rates across TP4 (~39.7%) |
+| `nvme` | 64 GiB | L1 & L14 pure NVMe (`cache=0`) + TP4 head interleave | ~5.7 GiB (~57 GiB) | ~404 s (-211 s) | `c=1` ~-5%, `c=32` ~-17.7% | **64 GiB RAM servers** and fastest cold boot |
 
 ### 2. PCIe Collective Mode (`HDLAB_PCIE_AR_IMPL`)
 
@@ -64,6 +66,21 @@ Check your GPU interconnect with `nvidia-smi topo -m`:
 | Root-complex (`NODE` / `PHB`) or single PEX switch (`PIX`) | `ce-int8` *(default)* | Flat 4-rank block-32 INT8 DMA AllReduce (2x less PCIe traffic than BF16) |
 | Dual PEX switches (`PXB` pairs `(0,1)` and `(2,3)`) | `ce-int8-hier` | 2-stage hierarchical INT8 AllReduce (4x less cross-RC traffic than BF16) |
 | NVLink (`NV#`, e.g. SXM4/SXM5) | `off` | Disables custom PCIe AllReduce and uses NCCL over NVLink |
+
+### 3. Interactive Priority-Exclusive Lane (`HDLAB_PRIORITY_EXCLUSIVE`)
+
+Included in this recipe by default via [`hdlab-vllm-sm80@feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
+
+When one server handles both background batch jobs (`c=16..32`) and interactive chat requests, normal continuous batching drops interactive decode speed to per-worker batch speed (~30-50 tok/s). Enabling `HDLAB_PRIORITY_EXCLUSIVE=1` temporarily pauses lower-priority batch decoding whenever a high-priority request (`priority <= HDLAB_PRIORITY_MAX`, default `-10`) arrives, allowing interactive turns to run at near `c=1` speed (~210-400+ tok/s) and resuming background workers immediately afterward.
+
+| Env Var | Default | Notes |
+| :--- | :---: | :--- |
+| `HDLAB_PRIORITY_EXCLUSIVE` | `1` | `1` enables priority-exclusive preemption (`--scheduling-policy priority`); `0` disables |
+| `HDLAB_PRIORITY_MAX` | `-10` | Requests with `priority <= -10` enter the exclusive interactive lane |
+| `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | Max seconds an interactive turn can hold exclusive access before yielding (prevents batch starvation; `0` = no limit) |
+| `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 67K context reloads in ~14-15 ms); set `65536` or `131072` only when running without CPU KV offload |
+
+An optional HTTP proxy (`tools/pm_proxy.py` in `hdlab-vllm-sm80@feat/priority-exclusive`) can inject `priority: -10` automatically on a dedicated interactive port (e.g. `18601` -> `18600`) so standard OpenAI clients need no custom request parameters.
 
 ---
 
@@ -84,10 +101,16 @@ MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1017
 GPU_DEVICES=0,1,2,3
 PORT=8000
 
-# Pick from the preset tables above
+# Engram & PCIe presets (see tables above)
 HDLAB_ENGRAM_MODE=hybrid
 HDLAB_PCIE_AR_IMPL=ce-int8
 HDLAB_KV_OFFLOADING_SIZE=0
+
+# Interactive priority-exclusive lane (built in by default from feat/priority-exclusive)
+HDLAB_PRIORITY_EXCLUSIVE=1
+HDLAB_PRIORITY_MAX=-10
+HDLAB_PRIORITY_MAX_EXCLUSIVE_S=15
+HDLAB_PRIORITY_KV_RESERVE_TOKENS=0
 
 # Optional: pin to the NUMA node attached to your GPUs (check `nvidia-smi topo -m`)
 # CPUSET_CPUS=0-23,48-71
@@ -101,11 +124,15 @@ HDLAB_KV_OFFLOADING_SIZE=0
 docker compose build
 ```
 
-The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, applies the plain-text Apache-2.0 SM80 patches and [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80), and compiles `libpcie_ar.so`, `libengram_nvme.so`, and `drop-model-pagecache` from source.
+The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, and `drop-model-pagecache` from source.
 
-On NVLink SXM nodes, you can skip compiling the PCIe AllReduce extension:
+Optional build overrides:
 
 ```bash
+# Build without the priority-exclusive scheduler patch (clean main branch)
+docker compose build --build-arg HDLAB_EXTENSIONS_REF=main
+
+# NVLink SXM nodes (skip PCIe AllReduce)
 docker compose build --build-arg ENABLE_PCIE_AR=0
 ```
 
@@ -176,11 +203,10 @@ Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, PCIe Gen4 x16, single-NUMA `NOD
 - **High host RAM usage right after startup**: Linux keeps recently read safetensors shards in the OS page cache. Run `/usr/local/bin/drop-model-pagecache "$MODEL_DIR"` (or wait for the launcher's automatic post-health eviction) to reclaim page cache without touching pinned Engram memory.
 - **Multi-socket NUMA slowdown**: Check `nvidia-smi topo -m` and set `CPUSET_CPUS` and `CPUSET_MEMS` in `.env` to the NUMA node directly attached to your 4 GPUs.
 - **CUDA OOM on long prefill (32K-131K)**: Keep `DSV41_PREFILL_CHUNK_REQS=1` and `DSV41_INDEXER_BUF_MULT=6` enabled (defaults in `compose.yml`) and reduce `KV_CACHE_MEMORY` (e.g., `1600000000`) if needed.
-- **Interactive chat feels slow during heavy batch jobs**: Switch the HDLAB extension ref in `Dockerfile` to the [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive) branch and enable `HDLAB_PRIORITY_EXCLUSIVE=1`.
 
 ---
 
 ## Related Repository & License
 
-- Core extensions & patches: [pora1245/hdlab-vllm-sm80](https://github.com/pora1245/hdlab-vllm-sm80)
+- Core extensions & patches: [pora1245/hdlab-vllm-sm80](https://github.com/pora1245/hdlab-vllm-sm80) (`main` for base extensions; `feat/priority-exclusive` for the interactive priority lane included by default here)
 - License: **Apache License 2.0** (all runtime extensions and patches are Apache-2.0 / MIT; zero AGPL/GPL quantization dependencies).
