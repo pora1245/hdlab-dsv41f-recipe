@@ -63,7 +63,8 @@ Check your GPU interconnect with `nvidia-smi topo -m`:
 
 | Topology (`nvidia-smi topo -m`) | Setting | Notes |
 | :--- | :--- | :--- |
-| Root-complex (`NODE` / `PHB`) or single PEX switch (`PIX`) | `ce-int8` *(default)* | Flat 4-rank block-32 INT8 DMA AllReduce (2x less PCIe traffic than BF16) |
+| Auto-detect *(default)* | `auto` | Inspects `nvidia-smi topo -m` at startup (`NV*` -> `off`, 2+2 `PXB` -> `ce-int8-hier`, otherwise `ce-int8`) |
+| Root-complex (`NODE` / `PHB`) or single PEX switch (`PIX`) | `ce-int8` | Flat 4-rank block-32 INT8 DMA AllReduce (2x less PCIe traffic than BF16) |
 | Dual PEX switches (`PXB` pairs `(0,1)` and `(2,3)`) | `ce-int8-hier` | 2-stage hierarchical INT8 AllReduce (4x less cross-RC traffic than BF16) |
 | NVLink (`NV#`, e.g. SXM4/SXM5) | `off` | Disables custom PCIe AllReduce and uses NCCL over NVLink |
 
@@ -76,11 +77,11 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 | Env Var | Default | Notes |
 | :--- | :---: | :--- |
 | `HDLAB_PRIORITY_EXCLUSIVE` | `1` | `1` enables priority-exclusive preemption (`--scheduling-policy priority`); `0` disables |
+| `HDLAB_PRIORITY_PROXY` | `1` | Runs `pm_proxy.py` on `PORT` in front of internal vLLM so one API URL exposes both normal and `-priority` models; set `0` to expose vLLM directly |
+| `HDLAB_PRIORITY_MODEL_SUFFIX` | `-priority` | Suffix added to `SERVED_NAME` for the priority lane (e.g., `deepseek-v4.1-flash-priority`) |
 | `HDLAB_PRIORITY_MAX` | `-10` | Requests with `priority <= -10` enter the exclusive interactive lane |
 | `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | Max seconds an interactive turn can hold exclusive access before yielding (prevents batch starvation; `0` = no limit) |
 | `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 67K context reloads in ~14-15 ms); set `65536` or `131072` only when running without CPU KV offload |
-
-An optional HTTP proxy (`tools/pm_proxy.py` in `hdlab-vllm-sm80@feat/priority-exclusive`) can inject `priority: -10` automatically on a dedicated interactive port (e.g. `18601` -> `18600`) so standard OpenAI clients need no custom request parameters.
 
 ---
 
@@ -103,11 +104,13 @@ PORT=8000
 
 # Engram & PCIe presets (see tables above)
 HDLAB_ENGRAM_MODE=hybrid
-HDLAB_PCIE_AR_IMPL=ce-int8
+HDLAB_PCIE_AR_IMPL=auto
 HDLAB_KV_OFFLOADING_SIZE=0
 
 # Interactive priority-exclusive lane (built in by default from feat/priority-exclusive)
 HDLAB_PRIORITY_EXCLUSIVE=1
+HDLAB_PRIORITY_PROXY=1
+HDLAB_PRIORITY_MODEL_SUFFIX=-priority
 HDLAB_PRIORITY_MAX=-10
 HDLAB_PRIORITY_MAX_EXCLUSIVE_S=15
 HDLAB_PRIORITY_KV_RESERVE_TOKENS=0
@@ -146,6 +149,50 @@ docker compose logs -f
 *(Prefer plain Docker without Compose? Use `./scripts/run.sh` with the same environment variables.)*
 
 Initial startup loads the 48 shards, repacks weights for Marlin, and captures `FULL` and `PIECEWISE` CUDA graphs (typically ~7-9 minutes on first boot; subsequent boots reuse compiled kernels from `CACHE_DIR`).
+
+---
+
+## Using the Priority-Exclusive Lane
+
+With `HDLAB_PRIORITY_EXCLUSIVE=1` and `HDLAB_PRIORITY_PROXY=1` (the defaults), you only need a **single OpenAI-compatible API endpoint** (`http://<host>:8000/v1`). The built-in proxy (`tools/pm_proxy.py` in `model` mode) exposes two model names from that endpoint:
+
+- **`deepseek-v4.1-flash`** — normal batch lane. Requests run with standard continuous batching alongside other background jobs.
+- **`deepseek-v4.1-flash-priority`** — exclusive interactive lane. The proxy strips `-priority` and injects `"priority": -10` before forwarding to vLLM, temporarily pausing background batch workers so the interactive turn decodes at near `c=1` speed (~210-400+ tok/s).
+
+### Check exposed models
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models | jq '.data[].id'
+# "deepseek-v4.1-flash"
+# "deepseek-v4.1-flash-priority"
+```
+
+### Route requests by model name
+
+```bash
+# Normal / background batch request
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash",
+    "messages": [{"role": "user", "content": "Summarize this log batch..."}]
+  }'
+
+# Interactive priority-exclusive request (preempts active batch workers)
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash-priority",
+    "messages": [{"role": "user", "content": "Explain why this test failed."}]
+  }'
+```
+
+### Standard OpenAI UIs (Open WebUI, Cursor, Continue, Cline)
+
+Configure **one** OpenAI base URL (`http://<host>:8000/v1`). Both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority` appear in the client's model dropdown — pick `-priority` for interactive chat and the base name for batch/agent workers.
+
+- **Direct priority without proxy**: set `HDLAB_PRIORITY_PROXY=0` and pass `"priority": -10` directly in your request JSON body.
+- **Dedicated interactive port (legacy)**: run `PM_PROXY_MODE=port` via `tools/pm_proxy.py` if you prefer separating lanes by port instead of model name.
 
 ---
 
