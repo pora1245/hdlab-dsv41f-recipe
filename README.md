@@ -230,17 +230,16 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ## Reference Measurements
 
-Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=ce-int8`, upstream SM80 Marlin kernels (`MarlinMxfp8LinearKernel` + `MarlinExperts` + SM80 Triton Sparse MLA Split-K + fused mHC):
+Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8`, `rows=48..3072`), `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 kernels (`mxfp8_sm80.cu` high-M cuBLAS prefill + wave alignment + SM-weighted EPLB + upstream Marlin decode + SM80 Triton Sparse MLA Split-K + fused mHC):
 
 | Metric | Value | Notes |
 | :--- | :--- | :--- |
 | GSM8K `c=1` / `c=24` | 12/12 & 24/24 | Greedy, `max_tokens=1024`, `Xid=0` |
-| Decode `c=1` (Prose / Math / Code / Struct) | 211.2 / 235.8 / 310.3 / 402.4 tok/s | DSpark 5-token spec decode |
-| Decode `c=8` steady | 557.7 tok/s | 20 s steady window |
-| Decode `c=16` steady | 679.4 tok/s | 20 s steady window |
-| Decode `c=32` steady | 864.9 tok/s | 20 s steady window (peak engine 990.3 tok/s) |
-| Prefill 8K / 32K | 4,280 / 3,942 tok/s | `Xid=0` |
-| Container RSS (`hybrid`) | 113.4 GiB | ~95 GiB less than `ram` mode |
+| Decode `c=8` steady | 684.9 tok/s | 20 s steady window (+22.8% vs v1) |
+| Decode `c=16` steady | 949.3 tok/s | 20 s steady window (+39.7% vs v1) |
+| Decode `c=32` steady | 1,097.4 tok/s | 20 s steady window (up to 1,100.6 tok/s, +26.9% vs v1) |
+| Prefill 8K / 32K | 5,070 / 4,621 tok/s | `1.76 s` / `7.88 s` TTFT, `Xid=0` (+18.5% / +17.2% vs v1) |
+| Container RSS (`hybrid`) | 114.0 GiB | ~95 GiB less than `ram` mode |
 
 ---
 
@@ -249,7 +248,7 @@ Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, PCIe Gen4 x16, single-NUMA `NOD
 - **`io_uring_setup: Operation not permitted (EPERM)`**: Non-`ram` Engram modes require `io_uring`. `compose.yml` sets `security_opt: ["seccomp:unconfined"]` automatically; if using a hardened seccomp profile, allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
 - **High host RAM usage right after startup**: Linux keeps recently read safetensors shards in the OS page cache. Run `/usr/local/bin/drop-model-pagecache "$MODEL_DIR"` (or wait for the launcher's automatic post-health eviction) to reclaim page cache without touching pinned Engram memory.
 - **Multi-socket NUMA slowdown**: Check `nvidia-smi topo -m` and set `CPUSET_CPUS` and `CPUSET_MEMS` in `.env` to the NUMA node directly attached to your 4 GPUs.
-- **CUDA OOM on long prefill (32K-131K)**: Keep `DSV41_PREFILL_CHUNK_REQS=1` and `DSV41_INDEXER_BUF_MULT=6` enabled (defaults in `compose.yml`) and reduce `KV_CACHE_MEMORY` (e.g., `1600000000`) if needed.
+- **CUDA OOM on long prefill (32K-131K)**: Keep `DSV41_PREFILL_CHUNK_REQS=1`, `DSV41_INDEXER_BUF_MULT=6`, and `KV_CACHE_MEMORY=1200000000` (defaults in `compose.yml`, ~376K GPU KV tokens with adaptive verification enabled).
 
 ---
 

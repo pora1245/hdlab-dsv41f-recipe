@@ -1,0 +1,83 @@
+services:
+  hdlab-dsv41f:
+    image: ${IMAGE:-hdlab-dsv41f:latest}
+    container_name: ${CONTAINER_NAME:-hdlab-dsv41f}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_IMAGE: ${CUDA_IMAGE:-nvidia/cuda:13.0.0-devel-ubuntu24.04}
+        VLLM_COMMIT: ${VLLM_COMMIT:-179dd0fa9}
+        HDLAB_EXTENSIONS_REF: ${HDLAB_EXTENSIONS_REF:-feat/priority-exclusive}
+        BASE_STAGE: ${BASE_STAGE:-vllm-source}
+        CUSTOM_BASE_IMAGE: ${CUSTOM_BASE_IMAGE:-nvidia/cuda:13.0.0-devel-ubuntu24.04}
+        ENABLE_SM80_PATCHES: ${ENABLE_SM80_PATCHES:-1}
+        ENABLE_ENGRAM_NVME: ${ENABLE_ENGRAM_NVME:-1}
+        ENABLE_PCIE_AR: ${ENABLE_PCIE_AR:-1}
+        ENABLE_ADAPTIVE_VERIFY_SM80: ${ENABLE_ADAPTIVE_VERIFY_SM80:-1}
+        ENABLE_SM80_KERNELS: ${ENABLE_SM80_KERNELS:-1}
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    volumes:
+      - ${MODEL_DIR:?Set MODEL_DIR in .env to your DeepSeek-V4.1-Flash checkpoint directory}:/models/model:ro
+      - ${CACHE_DIR:-./.cache}:/root/.cache
+    environment:
+      HOST: ${HOST:-127.0.0.1}
+      PORT: ${PORT:-8000}
+      SERVED_NAME: ${SERVED_NAME:-deepseek-v4.1-flash}
+      MAX_MODEL_LEN: ${MAX_MODEL_LEN:-131072}
+      MAX_NUM_SEQS: ${MAX_NUM_SEQS:-32}
+      MAX_NUM_BATCHED_TOKENS: ${MAX_NUM_BATCHED_TOKENS:-3072}
+      KV_CACHE_MEMORY: ${KV_CACHE_MEMORY:-1200000000}
+      SPEC_TOKENS: ${SPEC_TOKENS:-5}
+      HDLAB_ENGRAM_MODE: ${HDLAB_ENGRAM_MODE:-hybrid}
+      HDLAB_ENGRAM_CACHE_MB: ${HDLAB_ENGRAM_CACHE_MB:-}
+      HDLAB_ENGRAM_INTERLEAVE: ${HDLAB_ENGRAM_INTERLEAVE:-auto}
+      HDLAB_ENGRAM_RAM_HOST_GATHER: ${HDLAB_ENGRAM_RAM_HOST_GATHER:-1}
+      HDLAB_ENGRAM_QD: ${HDLAB_ENGRAM_QD:-256}
+      HDLAB_PCIE_AR_IMPL: ${HDLAB_PCIE_AR_IMPL:-auto}
+      HDLAB_PCIE_AR_MIN_ROWS: ${HDLAB_PCIE_AR_MIN_ROWS:-48}
+      HDLAB_PCIE_AR_MAX_ROWS: ${HDLAB_PCIE_AR_MAX_ROWS:-}
+      HDLAB_ADAPTIVE_VERIFICATION: ${HDLAB_ADAPTIVE_VERIFICATION:-true}
+      HDLAB_KV_OFFLOADING_SIZE: ${HDLAB_KV_OFFLOADING_SIZE:-0}
+      HDLAB_KV_OFFLOADING_BACKEND: ${HDLAB_KV_OFFLOADING_BACKEND:-native}
+      HDLAB_PRIORITY_EXCLUSIVE: ${HDLAB_PRIORITY_EXCLUSIVE:-1}
+      HDLAB_PRIORITY_MAX: ${HDLAB_PRIORITY_MAX:--10}
+      HDLAB_PRIORITY_MAX_EXCLUSIVE_S: ${HDLAB_PRIORITY_MAX_EXCLUSIVE_S:-15}
+      HDLAB_PRIORITY_KV_RESERVE_TOKENS: ${HDLAB_PRIORITY_KV_RESERVE_TOKENS:-0}
+      HDLAB_PRIORITY_PROXY: ${HDLAB_PRIORITY_PROXY:-1}
+      HDLAB_PRIORITY_MODEL_SUFFIX: ${HDLAB_PRIORITY_MODEL_SUFFIX:--priority}
+      HDLAB_PRIORITY_UPSTREAM_PORT: ${HDLAB_PRIORITY_UPSTREAM_PORT:-18000}
+      DSV41_PREFILL_CHUNK_REQS: ${DSV41_PREFILL_CHUNK_REQS:-1}
+      DSV41_INDEXER_BUF_MULT: ${DSV41_INDEXER_BUF_MULT:-6}
+      DSV41_MHC_FUSED_MAX: ${DSV41_MHC_FUSED_MAX:-256}
+      VLLM_DSV41_DECODE_SPLITK: ${VLLM_DSV41_DECODE_SPLITK:-1}
+      NVIDIA_VISIBLE_DEVICES: ${GPU_DEVICES:-0,1,2,3}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+    logging:
+      driver: json-file
+      options:
+        max-size: "200m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${PORT:-8000}/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 40
+      start_period: 600s
