@@ -49,13 +49,13 @@ Total size on disk is **~476 GiB** across 48 safetensors files. Keep the directo
 
 All five modes are bit-exact (`0 ULP` parity, GSM8K `12/12` + `24/24`). Relative decode/prefill impacts below were measured across all five modes on the same 4x CMP 170HX server:
 
-| Mode | Host RAM Required | Layer 1 / Layer 14 Placement | Engram RAM (Container RSS) | Boot Time | Relative Throughput vs `ram` | Best For |
+| Mode | Host RAM Required | Layer 1 / Layer 14 Placement | Engram RAM (Container RSS, `kv=0`) | Warm Boot | Relative Throughput vs `ram` | Best For |
 | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
-| `ram` | 256+ GiB | L1 RAM / L14 RAM (`RAM_HOST_GATHER=1`) | ~190 GiB (~205 GiB) | ~615 s | Baseline (`100%`) | Dedicated 256+ GiB servers maximizing peak throughput |
-| `hybrid` *(default)* | 128-256 GiB | L1 RAM / L14 NVMe + 1 GiB/rank cache | ~98 GiB (~113 GiB) | ~507 s (-108 s) | `c=1` ~0%, `c=32` ~-1.7% | Best default: saves **~95 GiB RAM** with near-zero decode loss |
-| `balanced` | 128 GiB | L1 R2-3 RAM, R0-1 NVMe / L14 NVMe + 2 GiB/rank cache | ~58 GiB (~108 GiB) | ~439 s (-176 s) | `c=1` ~-5%, `c=32` ~-7.7%, 32K prefill ~96% | 128 GiB hosts keeping headroom for CPU KV offload |
-| `nvme-cache` | 96-128 GiB | L1 & L14 NVMe + 2 GiB/rank cache + TP4 head interleave | ~13-22 GiB (~63 GiB) | ~429 s (-186 s) | `c=1` ~-6%, `c=32` ~-9.6% | Low-RAM servers; head interleaving equalizes miss rates across TP4 (~39.7%) |
-| `nvme` | 64 GiB | L1 & L14 pure NVMe (`cache=0`) + TP4 head interleave | ~5.7 GiB (~57 GiB) | ~404 s (-211 s) | `c=1` ~-5%, `c=32` ~-17.7% | **64 GiB RAM servers** and fastest cold boot |
+| `ram` | 256+ GiB | L1 RAM / L14 RAM (`RAM_HOST_GATHER=1`) | ~190 GiB (**204.2 GiB**) | ~563 s | Baseline (`100%`) | Dedicated 256+ GiB servers |
+| `hybrid` *(default)* | 128–256 GiB | L1 RAM / L14 NVMe + 1 GiB/rank cache | ~98 GiB (~113 GiB; **128.5–131.2 GiB** w/ 16 GiB KV) | ~467 s (-96 s) | **`c=32` 1,488.2 tok/s** (matches/exceeds `ram`) | Best default: saves **~73–90 GiB RAM** with zero decode loss |
+| `balanced` | 128 GiB | L1 R2-3 RAM, R0-1 NVMe / L14 NVMe + 2 GiB/rank cache | ~58 GiB (~108 GiB) | ~439 s (-124 s) | `c=32` ~93%, 32K prefill ~96% | 128 GiB hosts keeping headroom for CPU KV offload |
+| `nvme-cache` | 96–128 GiB | L1 & L14 NVMe + 2 GiB/rank cache + TP4 head interleave | ~13–22 GiB (~63 GiB) | ~429 s (-134 s) | `c=32` ~90% | Low-RAM servers; head interleaving equalizes miss rates (~39.7%) |
+| `nvme` | 32–64 GiB | L1 & L14 pure NVMe (`cache=0`) + TP4 head interleave | ~5.7 GiB (**20.5 GiB** post-evict) | **~355 s** (-208 s) | **`c=32` 1,325.3 tok/s** (`91%`), **32K prefill `8,111 tok/s`** (`99%`) | **64 GiB RAM servers** and fastest cold/warm boot |
 
 ### 2. PCIe Collective Mode (`HDLAB_PCIE_AR_IMPL`)
 
@@ -64,11 +64,23 @@ Check your GPU interconnect with `nvidia-smi topo -m`:
 | Topology (`nvidia-smi topo -m`) | Setting | Notes |
 | :--- | :--- | :--- |
 | Auto-detect *(default)* | `auto` | Inspects `nvidia-smi topo -m` at startup (`NV*` -> `off`, 2+2 `PXB` -> `ce-int8-hier`, otherwise `ce-int8`) |
-| Root-complex (`NODE` / `PHB`) or single PEX switch (`PIX`) | `ce-int8` | Flat 4-rank block-32 INT8 DMA AllReduce (2x less PCIe traffic than BF16) |
+| Root-complex (`NODE` / `PHB`) or single PEX switch (`PIX`) | `ce-int8` | Flat 4-rank vectorized single-shot block-64 INT8 DMA AllReduce (`24..3072` rows, ~2x less PCIe traffic than BF16) |
 | Dual PEX switches (`PXB` pairs `(0,1)` and `(2,3)`) | `ce-int8-hier` | 2-stage hierarchical INT8 AllReduce (4x less cross-RC traffic than BF16) |
 | NVLink (`NV#`, e.g. SXM4/SXM5) | `off` | Disables custom PCIe AllReduce and uses NCCL over NVLink |
 
-### 3. Interactive Priority-Exclusive Lane (`HDLAB_PRIORITY_EXCLUSIVE`)
+### 3. CPU RAM KV Cache Offloading (`HDLAB_KV_OFFLOADING_SIZE`)
+
+DeepSeek-V4.1 uses replicated MLA (`num_kv_heads=1`), so with `patch_offload_dsv41.py` all 4 TP ranks share a single deduplicated `/dev/shm` mmap (4x capacity per GiB) while skipping non-offloadable `CircularBufferSpec` compressor groups cleanly. Adjust `HDLAB_KV_OFFLOADING_SIZE` in `.env` (or pass it on the command line to `./scripts/run.sh`) to trade host RAM for long-context prefix retention:
+
+| `HDLAB_KV_OFFLOADING_SIZE` | Host RAM Added (`/dev/shm`) | Approx. Offloaded Capacity | Recommended Host RAM (`hybrid` Engram) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `0` | 0 GiB | GPU VRAM only (~376K–666K tok) | 64–128 GiB (`nvme` / `balanced`) | Lowest RAM footprint; no CPU reload |
+| `8` | ~8.6 GiB | ~9M tokens | 128–160 GiB | Good for `balanced` / `nvme-cache` on 128 GiB hosts |
+| `16` *(default)* | ~17.2 GiB | ~18.5M tokens (~24x VRAM KV) | 160–256 GiB | Verified: 66K VRAM-evicted prompt reloads in **`0.365 s` TTFT** vs `15.43 s` cold (**42.3x** faster, `20.4 GB/s` H2D) |
+| `32` / `64` | ~34 / ~69 GiB | ~37M / ~74M tokens | 256–512 GiB | Multi-tenant long-context chat & coding agents |
+| `auto` | Dynamic | Sized from host/cgroup RAM | Any | Computes `(min(MemAvailable, cgroup_max) - engram_est - 24 GiB)` rounded to 8 GiB steps, capped at `64 GiB` (`0` if headroom `< 16 GiB`) |
+
+### 4. Interactive Priority-Exclusive Lane (`HDLAB_PRIORITY_EXCLUSIVE`)
 
 Included in this recipe by default via [`hdlab-vllm-sm80@feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
 
@@ -81,7 +93,15 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 | `HDLAB_PRIORITY_MODEL_SUFFIX` | `-priority` | Suffix added to `SERVED_NAME` for the priority lane (e.g., `deepseek-v4.1-flash-priority`) |
 | `HDLAB_PRIORITY_MAX` | `-10` | Requests with `priority <= -10` enter the exclusive interactive lane |
 | `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | Max seconds an interactive turn can hold exclusive access before yielding (prevents batch starvation; `0` = no limit) |
-| `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 67K context reloads in ~14-15 ms); set `65536` or `131072` only when running without CPU KV offload |
+| `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 32K/66K context reloads in `0.179–0.365 s` E2E TTFT); set `65536` or `131072` only when running with `HDLAB_KV_OFFLOADING_SIZE=0` |
+
+### 5. Asymmetric-SM EPLB Weighting (`HDLAB_SM_EPLB`)
+
+On asymmetric-SM GPUs (such as CMP 170HX `128/126/110/108` SMs), HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
+
+- `auto` *(default)*: exports `HDLAB_SM_WEIGHTED_EPLB=1` without forcing `--enable-eplb` (safe on upstream `DeepSeek-V4.1-Flash`, which does not yet register vLLM's `SupportsEplb` / `expert_load_view`).
+- `on`: enables `HDLAB_SM_WEIGHTED_EPLB=1` and passes `--enable-eplb` with `"communicator":"torch_gloo"` (avoids PCIe NIXL/UCX hangs on models implementing `SupportsEplb`).
+- `off`: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
 
 ---
 
@@ -102,10 +122,10 @@ MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1017
 GPU_DEVICES=0,1,2,3
 PORT=8000
 
-# Engram & PCIe presets (see tables above)
+# Engram, PCIe & CPU KV presets (see tables above)
 HDLAB_ENGRAM_MODE=hybrid
 HDLAB_PCIE_AR_IMPL=auto
-HDLAB_KV_OFFLOADING_SIZE=0
+HDLAB_KV_OFFLOADING_SIZE=16   # 0 (off), auto, or GiB (e.g. 8, 16, 32, 64)
 
 # Interactive priority-exclusive lane (built in by default from feat/priority-exclusive)
 HDLAB_PRIORITY_EXCLUSIVE=1
@@ -238,16 +258,26 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ## Reference Measurements
 
-Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_ENGRAM_MODE=hybrid`, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8`, `rows=48..3072`), `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 kernels (`mxfp8_sm80.cu` high-M cuBLAS prefill + wave alignment + SM-weighted EPLB + upstream Marlin decode + SM80 Triton Sparse MLA Split-K + fused mHC):
+Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8` 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`, `rows=24..3072`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_LAYER20_PRUNE=0` (100% exact 40-layer prefill), `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 custom CUDA kernels (`libsm80_kernels.so`) + `io_uring` `READ_FIXED`/`FIXED_FILE` cross-chunk Engram prefetch:
 
-| Metric | Value | Notes |
-| :--- | :--- | :--- |
-| GSM8K `c=1` / `c=24` | 12/12 & 24/24 | Greedy, `max_tokens=1024`, `Xid=0` |
-| Decode `c=8` steady | 684.9 tok/s | 20 s steady window (+22.8% vs v1) |
-| Decode `c=16` steady | 949.3 tok/s | 20 s steady window (+39.7% vs v1) |
-| Decode `c=32` steady | 1,097.4 tok/s | 20 s steady window (up to 1,100.6 tok/s, +26.9% vs v1) |
-| Prefill 8K / 32K | 5,070 / 4,621 tok/s | `1.76 s` / `7.88 s` TTFT, `Xid=0` (+18.5% / +17.2% vs v1) |
-| Container RSS (`hybrid`) | 114.0 GiB | ~95 GiB less than `ram` mode |
+Primary decode throughput is measured via exact `usage.completion_tokens` on **3 uniform non-Korean categories** (English technical prose, Coding/algorithms, and Math/structured JSON); Korean-included mixed multilingual throughput is listed separately below.
+
+| Metric | **HDLAB v7 (`hybrid`, `16 GiB KV`)** | **HDLAB v7 (`ram`, `kv=0`)** | **HDLAB v7 (`nvme`, `kv=0`)** | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| GSM8K `c=1` / `c=24` & 37K Needle | **12/12 & 24/24** + PASS | 4/4 sanity PASS | 4/4 sanity PASS | Greedy, `Xid=0`, `0` OOM retries |
+| Decode `c=1` *(non-Korean 3-cat avg)* | **251.7 tok/s** | **194.3 tok/s** | **199.7 tok/s** | `hybrid`: Math/JSON `305.6`, Coding `286.6`, EN Prose `162.9` |
+| Decode `c=8` *(non-Korean 3-cat avg)* | **710.7 tok/s** | **656.8 tok/s** | — | `hybrid`: Coding `764.2`, Math/JSON `743.3` (`93–96 tok/s/worker`) |
+| Decode `c=16` *(non-Korean 3-cat avg)* | **1,066.8 tok/s** | **971.2 tok/s** | — | `hybrid`: mean `66.7 tok/s/worker` (Math/JSON `1,159.8`, Coding `1,151.8`) |
+| Decode `c=32` *(non-Korean 3-cat avg)* | **1,488.2 tok/s** | **1,456.5 tok/s** | **1,325.3 tok/s** | `hybrid`: mean `46.5 tok/s/worker` (**Coding `1,633.1`**, **Math/JSON `1,527.9`**) |
+| Decode `c=32` *(Korean-included mixed)* | **1,366.6 tok/s** | **1,316.4 tok/s** | **1,213.9 tok/s** | Separate multilingual reference (`37.9–42.7 tok/s/worker`) |
+| Prefill 8K *(synthetic, ~8.4K tok)* | **8,452.2 tok/s** (`0.997 s`) | — | **6,002.9 tok/s** (`1.383 s`) | Exact 40-layer prefill |
+| Prefill 32K *(synthetic, ~33.6K tok)* | **8,194.4 tok/s** (`4.104 s`) | — | **8,111.4 tok/s** (`4.074 s`) | Pure `nvme` within `1.0%` of `hybrid` |
+| Prefill 32K *(cold natural, 31,358 tok)* | **7,315.7 tok/s** (`4.286 s`) | — | — | Warm natural `7,340.6 tok/s` |
+| CPU KV offload (`16 GiB`, `/dev/shm`) | **`0.179 s` 32K reload** (`25.6x`) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA (`21.5 GB/s` D2H, `cached=32,512`) |
+| Container RAM / GPU Free VRAM | **128.5–131.2 GiB** (`211–323 MiB` free) | **204.2 GiB** (`437–549 MiB` free) | **20.5 GiB** (`531–643 MiB` free) | `nvme` runs in **20.5 GiB** container RAM (`355 s` warm boot) |
+
+Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
+`CODING 51.03` · `MATH_JSON 47.75` · `EN_PROSE 40.74 tok/s/worker` (aggregate **`1,488.2 tok/s`**, `46.51 tok/s/worker`).
 
 ---
 

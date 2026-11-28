@@ -4,6 +4,16 @@
 # cache sizing (HDLAB_KV_OFFLOADING_SIZE=auto), then execs vllm serve.
 set -euo pipefail
 
+# Load build-time compiled capabilities if present (written by Dockerfile)
+HDLAB_CAP_ENGRAM=1
+HDLAB_CAP_PCIE_AR=1
+HDLAB_CAP_ADAPTIVE_VERIFY=1
+HDLAB_CAP_KV_OFFLOAD=1
+if [[ -f /opt/hdlab-capabilities.env ]]; then
+  # shellcheck disable=SC1091
+  source /opt/hdlab-capabilities.env
+fi
+
 MODEL_CONTAINER_DIR=${MODEL_CONTAINER_DIR:-/models/model}
 SERVED_NAME=${SERVED_NAME:-deepseek-v4.1-flash}
 HOST=${HOST:-0.0.0.0}
@@ -23,11 +33,16 @@ ENGRAM_RAM_HOST_GATHER=${HDLAB_ENGRAM_RAM_HOST_GATHER:-1}
 ENGRAM_QD=${HDLAB_ENGRAM_QD:-256}
 
 PCIE_AR_IMPL=${HDLAB_PCIE_AR_IMPL:-auto}
-PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-48}
+PCIE_AR_MIN_ROWS=${HDLAB_PCIE_AR_MIN_ROWS:-24}
 PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-}
 
-KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-0}
+KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-16}
 KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
+SM_EPLB=${HDLAB_SM_EPLB:-auto}
+case $SM_EPLB in
+  auto|on|off) ;;
+  *) echo "[hdlab-dsv41f] ERROR: HDLAB_SM_EPLB must be auto, on, or off, got '$SM_EPLB'" >&2; exit 1 ;;
+esac
 
 PRIORITY_EXCLUSIVE=${HDLAB_PRIORITY_EXCLUSIVE:-1}
 PRIORITY_MAX=${HDLAB_PRIORITY_MAX:--10}
@@ -55,8 +70,8 @@ for line in out.splitlines():
     parts = line.split()
     if not parts:
         continue
-    if parts[0].startswith("GPU") and not header_cols and all(p.startswith("GPU") for p in parts[:2]):
-        header_cols = [p for p in parts if p.startswith("GPU")]
+    if parts[0].startswith("GPU") and not header_cols and all(re.fullmatch(r"GPU\d+", p) for p in parts[:2]):
+        header_cols = [p for p in parts if re.fullmatch(r"GPU\d+", p)]
         continue
     m = re.match(r"^GPU(\d+)$", parts[0])
     if m and header_cols:
@@ -91,7 +106,12 @@ if len(gpus) == 4:
     fast = [p for p in pairs if p[2] in ("PIX", "PXB")]
     slow = [p for p in pairs if p[2] in ("PHB", "NODE", "SYS")]
     if len(fast) == 2 and len(slow) == 4:
-        if len({fast[0][0], fast[0][1], fast[1][0], fast[1][1]}) == 4:
+        fast_pairs = {(min(p[0], p[1]), max(p[0], p[1])) for p in fast}
+        expected = {
+            (min(gpus[0], gpus[1]), max(gpus[0], gpus[1])),
+            (min(gpus[2], gpus[3]), max(gpus[2], gpus[3])),
+        }
+        if fast_pairs == expected:
             print("ce-int8-hier")
             sys.exit(0)
 
@@ -110,8 +130,20 @@ if [[ -z $PCIE_AR_MAX_ROWS ]]; then
   fi
 fi
 
-if [[ $KV_OFFLOADING_SIZE == auto ]]; then
+if [[ $HDLAB_CAP_KV_OFFLOAD == 0 ]]; then
+  if [[ $KV_OFFLOADING_SIZE != 0 && $KV_OFFLOADING_SIZE != auto ]]; then
+    echo "[hdlab-dsv41f] WARN: image built with ENABLE_KV_OFFLOAD_DSV41=0; forcing KV_OFFLOADING_SIZE=0" >&2
+  fi
+  KV_OFFLOADING_SIZE=0
+elif [[ $KV_OFFLOADING_SIZE == auto ]]; then
   avail_gib=$(awk '/MemAvailable:/ {printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ -r /sys/fs/cgroup/memory.max ]]; then
+    cg_max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+    if [[ $cg_max =~ ^[0-9]+$ ]]; then
+      cg_gib=$(( cg_max / 1073741824 ))
+      (( cg_gib < avail_gib )) && avail_gib=$cg_gib
+    fi
+  fi
   case $ENGRAM_MODE in
     ram)        engram_est=195 ;;
     hybrid)     engram_est=115 ;;
@@ -128,11 +160,16 @@ if [[ $KV_OFFLOADING_SIZE == auto ]]; then
   else
     KV_OFFLOADING_SIZE=0
   fi
+elif ! [[ $KV_OFFLOADING_SIZE =~ ^(0|[0-9]+([.][0-9]+)?)$ ]]; then
+  echo "[hdlab-dsv41f] ERROR: HDLAB_KV_OFFLOADING_SIZE must be 0, auto, or a non-negative number (GiB), got '$KV_OFFLOADING_SIZE'" >&2
+  exit 1
 fi
 
-mkdir -p /root/.cache/tmp
+mkdir -p /root/.cache/tmp /root/.cache/triton /root/.cache/torchinductor
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/root/.cache/triton}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-/root/.cache/torchinductor}"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export VLLM_NO_USAGE_STATS=1
 export DO_NOT_TRACK=1
@@ -149,32 +186,49 @@ export CUDA_MODULE_LOADING="${CUDA_MODULE_LOADING:-LAZY}"
 export PYTHONUNBUFFERED=1
 export TMPDIR=/root/.cache/tmp
 
-# SM80+ Sparse MLA Split-K, Fused mHC, and Long-Context VRAM headroom
+# SM80+ Sparse MLA Split-K, Fused mHC, v7 SM80 Kernels, and Long-Context VRAM headroom
 export VLLM_DSV41_DECODE_SPLITK="${VLLM_DSV41_DECODE_SPLITK:-1}"
-export DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-256}"
+export DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-8192}"
 export DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
 export DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
 export VLLM_MARLIN_USE_ATOMIC_ADD="${VLLM_MARLIN_USE_ATOMIC_ADD:-1}"
+export HDLAB_MHC_FN_BF16_CACHE="${HDLAB_MHC_FN_BF16_CACHE:-1}"
+export HDLAB_MOE_Q8_EPILOGUE_FUSE="${HDLAB_MOE_Q8_EPILOGUE_FUSE:-1}"
+export HDLAB_PCIE_CE_FANOUT="${HDLAB_PCIE_CE_FANOUT:-0}"
+if [[ $SM_EPLB == off ]]; then
+  export HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-0}"
+else
+  export HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-1}"
+fi
 
-# Module 1: 5-Mode Engram Offloading
-export VLLM_DSV41_ENGRAM_MODE="$ENGRAM_MODE"
-export VLLM_DSV41_ENGRAM_NVME_SCALE_RAM="${HDLAB_ENGRAM_SCALE_RAM:-1}"
-export VLLM_DSV41_ENGRAM_NVME_CACHE_MB="$ENGRAM_CACHE_MB"
-export VLLM_DSV41_ENGRAM_NVME_INTERLEAVE="$ENGRAM_INTERLEAVE"
-export VLLM_DSV41_ENGRAM_RAM_HOST_GATHER="$ENGRAM_RAM_HOST_GATHER"
-export VLLM_DSV41_ENGRAM_NVME_QD="$ENGRAM_QD"
+if [[ $HDLAB_CAP_ADAPTIVE_VERIFY == 0 ]]; then
+  ADAPTIVE_VERIFICATION=false
+fi
+
+# Module 1: 5-Mode Engram Offloading (skip cleanly when compiled with ENABLE_ENGRAM_NVME=0)
+if [[ $HDLAB_CAP_ENGRAM != 0 ]]; then
+  export VLLM_DSV41_ENGRAM_MODE="$ENGRAM_MODE"
+  export VLLM_DSV41_ENGRAM_NVME_SCALE_RAM="${HDLAB_ENGRAM_SCALE_RAM:-1}"
+  export VLLM_DSV41_ENGRAM_NVME_CACHE_MB="$ENGRAM_CACHE_MB"
+  export VLLM_DSV41_ENGRAM_NVME_INTERLEAVE="$ENGRAM_INTERLEAVE"
+  export VLLM_DSV41_ENGRAM_RAM_HOST_GATHER="$ENGRAM_RAM_HOST_GATHER"
+  export VLLM_DSV41_ENGRAM_NVME_QD="$ENGRAM_QD"
+else
+  ENGRAM_MODE=stock
+fi
 
 # Module 2: PCIe Collectives (disabled cleanly on NVLink SXM or when compiled with ENABLE_PCIE_AR=0)
-if [[ $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none && -n $PCIE_AR_IMPL && -f /opt/pcie-ar/libpcie_ar.so ]]; then
+if [[ $HDLAB_CAP_PCIE_AR != 0 && $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none && -n $PCIE_AR_IMPL && -f /opt/pcie-ar/libpcie_ar.so ]]; then
   export VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC="${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}"
   export VLLM_PCIE_AR_CE="$PCIE_AR_IMPL"
   export VLLM_PCIE_AR_CE_MIN_ROWS="$PCIE_AR_MIN_ROWS"
   export VLLM_PCIE_AR_CE_MAX_ROWS="$PCIE_AR_MAX_ROWS"
 else
+  PCIE_AR_IMPL=off
   unset VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC VLLM_PCIE_AR_CE || true
 fi
 
-echo "[hdlab-dsv41f] engram=${ENGRAM_MODE} pcie_ar=${PCIE_AR_IMPL} adaptive_verify=${ADAPTIVE_VERIFICATION} kv_offload=${KV_OFFLOADING_SIZE}GiB host=${HOST}:${PORT}"
+echo "[hdlab-dsv41f] engram=${ENGRAM_MODE} pcie_ar=${PCIE_AR_IMPL} adaptive_verify=${ADAPTIVE_VERIFICATION} kv_offload=${KV_OFFLOADING_SIZE}GiB sm_eplb=${SM_EPLB} host=${HOST}:${PORT}"
 
 ARGS=(
   "$MODEL_CONTAINER_DIR"
@@ -209,6 +263,12 @@ ARGS=(
 
 if [[ $KV_OFFLOADING_SIZE != 0 ]]; then
   ARGS+=(--kv-offloading-size="$KV_OFFLOADING_SIZE" --kv-offloading-backend="$KV_OFFLOADING_BACKEND")
+fi
+
+# Explicit SM-weighted EPLB opt-in (uses torch_gloo communicator to avoid NIXL/UCX hang on PCIe;
+# requires a model implementing vLLM's SupportsEplb / expert_load_view).
+if [[ $SM_EPLB == on ]]; then
+  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":true,"communicator":"torch_gloo"}')
 fi
 
 # Interactive Priority-Exclusive lane (active when built with HDLAB_EXTENSIONS_REF=feat/priority-exclusive)
