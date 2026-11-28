@@ -46,7 +46,7 @@ detect_pcie_ar_impl() {
     return
   fi
   python3 - <<'PY' 2>/dev/null || echo "ce-int8"
-import re, subprocess, sys
+import os, re, subprocess, sys
 out = subprocess.check_output(["nvidia-smi", "topo", "-m"], text=True, stderr=subprocess.DEVNULL)
 out = re.sub(r"\x1b\[[0-9;]*m", "", out)
 rows = {}
@@ -65,6 +65,13 @@ for line in out.splitlines():
         rows[idx] = {int(h[3:]): v for h, v in zip(header_cols, vals)}
 
 gpus = sorted(rows.keys())
+vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+if vis:
+    parts = [p.strip() for p in vis.split(",") if p.strip()]
+    if parts and all(p.isdigit() for p in parts):
+        sel = [int(p) for p in parts]
+        if all(g in rows for g in sel):
+            gpus = sorted(set(sel))
 if len(gpus) < 2:
     print("off")
     sys.exit(0)

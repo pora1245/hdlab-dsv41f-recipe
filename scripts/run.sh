@@ -7,10 +7,27 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_DIR=$(cd "$SCRIPT_DIR/.." && pwd)
 
 if [[ -f "$REPO_DIR/.env" ]]; then
-  set -a
-  # shellcheck disable=SC1091
-  source "$REPO_DIR/.env"
-  set +a
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%$'\r'}"
+    [[ -z $line || $line =~ ^[[:space:]]*# ]] && continue
+    line="${line#export }"
+    if [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      key="${BASH_REMATCH[1]}"
+      val="${BASH_REMATCH[2]}"
+      # Preserve caller-supplied environment variables over .env defaults
+      if [[ -z ${!key+x} ]]; then
+        if [[ $val =~ ^\"(.*)\"$ ]]; then
+          val="${BASH_REMATCH[1]}"
+        elif [[ $val =~ ^\'(.*)\'$ ]]; then
+          val="${BASH_REMATCH[1]}"
+        else
+          val="${val%%[[:space:]]#*}"
+          val="${val%"${val##*[![:space:]]}"}"
+        fi
+        export "$key=$val"
+      fi
+    fi
+  done < "$REPO_DIR/.env"
 fi
 
 IMAGE=${IMAGE:-hdlab-dsv41f:latest}

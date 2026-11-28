@@ -127,7 +127,7 @@ HDLAB_PRIORITY_KV_RESERVE_TOKENS=0
 docker compose build
 ```
 
-The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, and `drop-model-pagecache` from source.
+The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, `libsm80_kernels.so`, and `drop-model-pagecache` from source.
 
 Optional build overrides:
 
@@ -199,6 +199,14 @@ Configure **one** OpenAI base URL (`http://<host>:8000/v1`). Both `deepseek-v4.1
 ## Verification
 
 ### 1. Health & smoke test
+
+Run the bundled smoke-test script (checks `/health`, deterministic completion, and kernel `NVRM: Xid` count):
+
+```bash
+URL=http://127.0.0.1:8000 ./scripts/verify.sh
+```
+
+Or check manually with `curl`:
 
 ```bash
 curl -sf http://127.0.0.1:8000/health && echo "OK"

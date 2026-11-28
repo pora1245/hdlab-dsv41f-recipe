@@ -70,7 +70,7 @@ ARG CLEAN_BASE=1
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git patch ca-certificates build-essential liburing-dev \
+      git curl patch ca-certificates build-essential liburing-dev \
     && rm -rf /var/lib/apt/lists/*
 
 RUN git clone --depth 1 --branch "${HDLAB_EXTENSIONS_REF}" "${HDLAB_REPO}" /opt/hdlab
