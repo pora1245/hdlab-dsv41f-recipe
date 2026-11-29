@@ -95,7 +95,17 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 | `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | Max seconds an interactive turn can hold exclusive access before yielding (prevents batch starvation; `0` = no limit) |
 | `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 32K/66K context reloads in `0.179–0.365 s` E2E TTFT); set `65536` or `131072` only when running with `HDLAB_KV_OFFLOADING_SIZE=0` |
 
-### 5. Asymmetric-SM EPLB Weighting (`HDLAB_SM_EPLB`)
+### 5. Causal Encoder-Decoder (CED) Prefill Mode (`HDLAB_PREFILL_CED_MODE`)
+
+DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `20..39`, while each upper layer keeps only a local `128`-token sliding-window KV cache. HDLAB's scheduler-driven CED prefill (`patches/patch_prefill_layer20.py`) accelerates long prefills to **15,000–16,200+ tok/s** with **zero prefix-cache or CPU KV offload pollution**:
+
+| Mode | 40-Layer Tail | 32K Prefill (`hybrid`, `16 GiB KV`) | Prefix Cache & CPU KV Safety | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `exact` *(default)* | `2,560` tok (`20 × 128`) | **16,155.7 tok/s** (`SYN_32K`) / **14,793.2 tok/s** (`NAT_32K`) | **0% pollution** (`0` replay on multi-turn; exact rollback on mid-prefix branch) | Mathematically exact receptive field for layers `20..39` (`\|Δlp0\| <= 1.7e-5` vs `off`) |
+| `fast` *(opt-in)* | `128` tok (`1 × 128`) | **16,285.6 tok/s** (`33.6K`) / **16,242.7 tok/s** (`47K`) | **0% pollution** (per-request SWA clamping + bounded rollback) | Maximum prefill speed for long-context workloads |
+| `off` *(opt-in)* | Full prompt | **9,008.7 tok/s** (`SYN_32K`) / **8,279.3 tok/s** (`NAT_32K`) | Standard 40-layer prefill | Upstream behavior on every prefill token |
+
+### 6. Asymmetric-SM EPLB Weighting (`HDLAB_SM_EPLB`)
 
 On asymmetric-SM GPUs (such as CMP 170HX `128/126/110/108` SMs), HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
 
@@ -279,10 +289,10 @@ Primary decode throughput is measured via exact `usage.completion_tokens` on **3
 Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
 `CODING 49.92` · `MATH_JSON 48.81` · `EN_PROSE 41.16 tok/s/worker` (aggregate **`1,492.1 tok/s`**, `46.63 tok/s/worker`).
 
-Opt-in intermediate-chunk prefill pruning (`HDLAB_PREFILL_PRUNE_LAYER=0|20..39`, default `0`; 8 identical 32K QA prompts, `--no-enable-prefix-caching`, `temp=0.0`):
-- **`L0` (40L exact, default)**: `8,366.4 tok/s` (`4.105 s`), `QA 8/8`
-- **`L30` (`HDLAB_PREFILL_PRUNE_LAYER=30`)**: `11,194.3 tok/s` (`3.068 s`, `1.34x`), `QA 8/8`, `top1 8/8`, `exact 6/8`
-- **`L20` (`HDLAB_PREFILL_PRUNE_LAYER=20`)**: `16,333.6 tok/s` (`2.103 s`, `1.95x`), `QA 8/8`, `top1 8/8`, `exact 6/8`
+Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`; measured on `v7 hybrid` with `--enable-prefix-caching` and `16 GiB` CPU RAM KV offloading both ON):
+- **`exact` *(default, mathematically exact `2,560`-tok tail)***: `SYN_8K` **`13,342.4 tok/s`** (`0.632 s`), `SYN_32K` **`16,155.7 tok/s`** (`2.082 s`, `1.79x`), `NAT_32K` **`14,793.2 tok/s`** (`2.120 s`, `1.79x`), `8/8` 32K QA + `43K` Needle PASS, `Decode c=32` `1,478.0 tok/s` (zero regression), `0` replay on multi-turn hits (`0.393 s` CPU KV reload), zero cache pollution on mid-prefix branches (`|Δlp0| <= 1.7e-5` vs `off`)
+- **`fast` *(opt-in max speed, `128`-tok tail)***: `SYN_8K` *(11.6K)* **`14,500.3 tok/s`**, `33.6K` **`16,285.6 tok/s`**, `47K` **`16,242.7 tok/s`**, zero cache pollution (`0.383 s` CPU KV reload, `ALL_PASS=True`)
+- **`off` *(opt-in full 40L)***: `SYN_8K` `9,144.0 tok/s`, `SYN_32K` `9,008.7 tok/s`, `NAT_32K` `8,279.3 tok/s`
 
 ---
 
