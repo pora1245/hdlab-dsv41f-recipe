@@ -69,6 +69,7 @@ ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
 ARG ENABLE_SM80_KERNELS=1
 ARG ENABLE_KV_OFFLOAD_DSV41=1
 ARG CLEAN_BASE=1
+ARG HDLAB_ENABLE_EPLB_PATCH=auto
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -84,9 +85,19 @@ RUN if [ "${CLEAN_BASE}" = "1" ]; then \
     fi
 
 # Apply Apache-2.0 SM80 attention/mHC/router/DSpark patches
+# Older extension refs lack the module-only wo_a installer for prepatched bases.
 RUN if [ "${ENABLE_SM80_PATCHES}" = "1" ]; then \
       chmod +x /opt/hdlab/patches/sm80/apply_sm80_patches.sh && \
       /opt/hdlab/patches/sm80/apply_sm80_patches.sh /usr/local/lib/python3.12/dist-packages; \
+    elif [ "${ENABLE_SM80_KERNELS}" = "1" ] && \
+      grep -qs -- '--install-module-only' /opt/hdlab/patches/sm80/patch_wo_a_free.py; then \
+      python3 /opt/hdlab/patches/sm80/patch_wo_a_free.py /usr/local/lib/python3.12/dist-packages --install-module-only; \
+    fi && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then \
+      mhc_module=/usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py; \
+      if [ -f "$mhc_module" ]; then \
+        cp /opt/hdlab/patches/sm80/dsv41_mhc_fused.py "$mhc_module"; \
+      fi; \
     fi
 
 # Module 2: PCIe Multi-GPU Collectives (SM >= 8.0 fatbin, compiled from source)
@@ -128,11 +139,16 @@ RUN if [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ]; then \
 RUN if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then \
       test -d /opt/hdlab/extensions/sm80_kernels && \
       cp -r /opt/hdlab/extensions/sm80_kernels /opt/sm80-kernels && \
-      make -j"$(nproc)" -C /opt/sm80-kernels && \
-      python3 /opt/hdlab/patches/patch_sm80_kernels.py && \
-      if [ "${ENABLE_PCIE_AR}" = "1" ]; then \
-        test -f /opt/hdlab/patches/patch_prefill_tbo.py && \
+      make -B -j"$(nproc)" -C /opt/sm80-kernels && \
+      HDLAB_ENABLE_EPLB_PATCH="${HDLAB_ENABLE_EPLB_PATCH}" python3 /opt/hdlab/patches/patch_sm80_kernels.py && \
+      if [ -f /opt/hdlab/patches/patch_paged_mqa_dsv41.py ]; then \
+        python3 /opt/hdlab/patches/patch_paged_mqa_dsv41.py; \
+      fi && \
+      if [ "${ENABLE_PCIE_AR}" = "1" ] && [ -f /opt/hdlab/patches/patch_prefill_tbo.py ]; then \
         python3 /opt/hdlab/patches/patch_prefill_tbo.py; \
+      fi && \
+      if [ -f /opt/hdlab/patches/patch_mla_decode_inv_rope.py ]; then \
+        python3 /opt/hdlab/patches/patch_mla_decode_inv_rope.py; \
       fi && \
       test -f /opt/hdlab/patches/patch_prefill_layer20.py && \
       python3 /opt/hdlab/patches/patch_prefill_layer20.py && \

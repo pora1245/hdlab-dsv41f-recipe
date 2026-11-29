@@ -17,11 +17,12 @@ Everything in this recipe is built from official public base images and readable
 
 ## Checkpoint Setup
 
-This recipe does not distribute model weights. Download the official **DeepSeek-V4.1-Flash-1017** checkpoint ([`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), `MXFP8` linear with `ue8m0` 32x32 block scales + `MXFP4` experts) to a local NVMe directory, for example `/data/models/DeepSeek-V4.1-Flash-1017`:
+This recipe does not distribute model weights. Download the official **DeepSeek-V4.1-Flash-1017** checkpoint ([`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), `MXFP8` linear with `ue8m0` 32x32 block scales + `MXFP4` experts) to an NVMe directory of your choice:
 
 ```bash
+MODEL_DIR="$(pwd)/DeepSeek-V4.1-Flash-1017"
 huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
-  --local-dir /data/models/DeepSeek-V4.1-Flash-1017
+  --local-dir "$MODEL_DIR"
 ```
 
 *(Also compatible with [`deepseek-ai/DeepSeek-V4.1-Flash`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).)*
@@ -29,7 +30,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
 Verify the checkpoint directory before starting the container:
 
 ```text
-/data/models/DeepSeek-V4.1-Flash-1017/
+DeepSeek-V4.1-Flash-1017/
 ├── config.json                         # architectures: ["DeepseekV41ForCausalLM"], expert_dtype: "fp4"
 ├── model.safetensors.index.json
 ├── encoding/                           # tokenizer files
@@ -47,7 +48,7 @@ Total size on disk is **~476 GiB** across 48 safetensors files. Keep the directo
 
 ### 1. Engram Mode (`HDLAB_ENGRAM_MODE`) — RAM, Boot Time & Throughput Tradeoffs
 
-All five modes are bit-exact (`0 ULP` parity, GSM8K `12/12` + `24/24`). Relative decode/prefill impacts below were measured across all five modes on the same 4x CMP 170HX server:
+All five modes are bit-exact (`0 ULP` parity, GSM8K `12/12` + `24/24`). The v7 decode and prefill comparisons below were measured across all five modes on the same 4x CMP 170HX server:
 
 | Mode | Host RAM Required | Layer 1 / Layer 14 Placement | Engram RAM (Container RSS, `kv=0`) | Warm Boot | Relative Throughput vs `ram` | Best For |
 | :--- | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -97,13 +98,13 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 
 ### 5. Causal Encoder-Decoder (CED) Prefill Mode (`HDLAB_PREFILL_CED_MODE`)
 
-DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `20..39`, while each upper layer keeps only a local `128`-token sliding-window KV cache. HDLAB's scheduler-driven CED prefill (`patches/patch_prefill_layer20.py`) accelerates long prefills to **15,000–16,200+ tok/s** with **zero prefix-cache or CPU KV offload pollution**:
+DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `20..39`, while each upper layer keeps only a local `128`-token sliding-window KV cache. HDLAB's scheduler-driven CED prefill (`patches/patch_prefill_layer20.py`) reduces work in the upper layers. The v8 reference measurements below use `exact` mode.
 
-| Mode | 40-Layer Tail | 32K Prefill (`hybrid`, `16 GiB KV`) | Prefix Cache & CPU KV Safety | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| `exact` *(default)* | `2,560` tok (`20 × 128`) | **16,155.7 tok/s** (`SYN_32K`) / **14,793.2 tok/s** (`NAT_32K`) | **0% pollution** (`0` replay on multi-turn; exact rollback on mid-prefix branch) | Mathematically exact receptive field for layers `20..39` (`\|Δlp0\| <= 1.7e-5` vs `off`) |
-| `fast` *(opt-in)* | `128` tok (`1 × 128`) | **16,285.6 tok/s** (`33.6K`) / **16,242.7 tok/s** (`47K`) | **0% pollution** (per-request SWA clamping + bounded rollback) | Maximum prefill speed for long-context workloads |
-| `off` *(opt-in)* | Full prompt | **9,008.7 tok/s** (`SYN_32K`) / **8,279.3 tok/s** (`NAT_32K`) | Standard 40-layer prefill | Upstream behavior on every prefill token |
+| Mode | 40-Layer Tail | Behavior |
+| :--- | :---: | :--- |
+| `exact` *(default)* | `2,560` tok (`20 × 128`) | Preserves the full receptive field for layers `20..39` and rolls back cache state on mid-prefix branches |
+| `fast` *(opt-in)* | `128` tok (`1 × 128`) | Uses per-request sliding-window clamping and bounded rollback |
+| `off` *(opt-in)* | Full prompt | Runs all 40 layers on every prefill token |
 
 ### 6. Asymmetric-SM EPLB Weighting (`HDLAB_SM_EPLB`)
 
@@ -128,7 +129,7 @@ cp .env.example .env
 Edit `.env` to match your host:
 
 ```dotenv
-MODEL_DIR=/data/models/DeepSeek-V4.1-Flash-1017
+MODEL_DIR=<checkpoint-directory>
 GPU_DEVICES=0,1,2,3
 PORT=8000
 
@@ -159,6 +160,8 @@ docker compose build
 
 The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, `libsm80_kernels.so`, and `drop-model-pagecache` from source.
 
+Select an `HDLAB_EXTENSIONS_REF` that contains the v8 patches and CUDA sources to reproduce the v8 build. The Dockerfile applies the paged MQA and MLA decode inverse RoPE patches when the selected ref provides them.
+
 Optional build overrides:
 
 ```bash
@@ -184,15 +187,17 @@ Initial startup loads the 48 shards, repacks weights for Marlin, and captures `F
 
 ## Using the Priority-Exclusive Lane
 
-With `HDLAB_PRIORITY_EXCLUSIVE=1` and `HDLAB_PRIORITY_PROXY=1` (the defaults), you only need a **single OpenAI-compatible API endpoint** (`http://<host>:8000/v1`). The built-in proxy (`tools/pm_proxy.py` in `model` mode) exposes two model names from that endpoint:
+With `HDLAB_PRIORITY_EXCLUSIVE=1` and `HDLAB_PRIORITY_PROXY=1` (the defaults), you only need a **single OpenAI-compatible API endpoint** (`$SERVER_URL/v1`). The built-in proxy (`tools/pm_proxy.py` in `model` mode) exposes two model names from that endpoint:
 
 - **`deepseek-v4.1-flash`** — normal batch lane. Requests run with standard continuous batching alongside other background jobs.
 - **`deepseek-v4.1-flash-priority`** — exclusive interactive lane. The proxy strips `-priority` and injects `"priority": -10` before forwarding to vLLM, temporarily pausing background batch workers so the interactive turn decodes at near `c=1` speed (~210-400+ tok/s).
 
 ### Check exposed models
 
+Set `SERVER_URL` to your server origin, including its port.
+
 ```bash
-curl -s http://127.0.0.1:8000/v1/models | jq '.data[].id'
+curl -s "$SERVER_URL/v1/models" | jq '.data[].id'
 # "deepseek-v4.1-flash"
 # "deepseek-v4.1-flash-priority"
 ```
@@ -201,7 +206,7 @@ curl -s http://127.0.0.1:8000/v1/models | jq '.data[].id'
 
 ```bash
 # Normal / background batch request
-curl -s http://127.0.0.1:8000/v1/chat/completions \
+curl -s "$SERVER_URL/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-v4.1-flash",
@@ -209,7 +214,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   }'
 
 # Interactive priority-exclusive request (preempts active batch workers)
-curl -s http://127.0.0.1:8000/v1/chat/completions \
+curl -s "$SERVER_URL/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-v4.1-flash-priority",
@@ -219,7 +224,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 
 ### Standard OpenAI UIs (Open WebUI, Cursor, Continue, Cline)
 
-Configure **one** OpenAI base URL (`http://<host>:8000/v1`). Both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority` appear in the client's model dropdown — pick `-priority` for interactive chat and the base name for batch/agent workers.
+Configure **one** OpenAI base URL (`$SERVER_URL/v1`). Both `deepseek-v4.1-flash` and `deepseek-v4.1-flash-priority` appear in the client's model dropdown — pick `-priority` for interactive chat and the base name for batch/agent workers.
 
 - **Direct priority without proxy**: set `HDLAB_PRIORITY_PROXY=0` and pass `"priority": -10` directly in your request JSON body.
 - **Dedicated interactive port (legacy)**: run `PM_PROXY_MODE=port` via `tools/pm_proxy.py` if you prefer separating lanes by port instead of model name.
@@ -233,15 +238,15 @@ Configure **one** OpenAI base URL (`http://<host>:8000/v1`). Both `deepseek-v4.1
 Run the bundled smoke-test script (checks `/health`, deterministic completion, and kernel `NVRM: Xid` count):
 
 ```bash
-URL=http://127.0.0.1:8000 ./scripts/verify.sh
+URL="$SERVER_URL" ./scripts/verify.sh
 ```
 
 Or check manually with `curl`:
 
 ```bash
-curl -sf http://127.0.0.1:8000/health && echo "OK"
+curl -sf "$SERVER_URL/health" && echo "OK"
 
-curl -s http://127.0.0.1:8000/v1/chat/completions \
+curl -s "$SERVER_URL/v1/chat/completions" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-v4.1-flash",
@@ -266,40 +271,32 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ---
 
-## Reference Measurements
+## Verified HDLAB v8 Benchmarks
 
-Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8` 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 with 2-bank FIFO ping-pong + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`, `rows=24..3072`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_PRUNE_LAYER=0` (100% exact 40-layer prefill), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 custom CUDA kernels (`libsm80_kernels.so`) + `io_uring` `READ_FIXED`/`FIXED_FILE` cross-chunk Engram prefetch:
+The v8 run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology) with TP4+EP4, DSpark 5-token adaptive verification, and exact CED prefill. The non-Korean decode average covers English technical prose, Coding, and Math/JSON.
 
-Primary decode throughput is measured via exact `usage.completion_tokens` on **3 uniform non-Korean categories** (English technical prose, Coding/algorithms, and Math/structured JSON); Korean-included mixed multilingual throughput is listed separately below.
+| Decode workload | Throughput |
+| :--- | ---: |
+| `c=32` non-Korean average | **1,569.3 tok/s** |
+| `c=32` Coding | 1,704.1 tok/s |
+| `c=32` Math/JSON | 1,639.5 tok/s |
+| `c=8` non-Korean average | 732.0 tok/s |
+| `c=1` non-Korean average | 244.6 tok/s |
 
-| Metric | **HDLAB v7 (`hybrid`, `16 GiB KV`)** | **HDLAB v7 (`ram`, `kv=0`)** | **HDLAB v7 (`nvme`, `kv=0`)** | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| GSM8K `c=1` / `c=24` & 37K Needle | **12/12 & 24/24** + PASS (`8,223 tok/s`) | 4/4 sanity PASS | 4/4 sanity PASS | Greedy, `Xid=0`, `0` OOM retries |
-| Decode `c=1` *(non-Korean 3-cat avg)* | **229.2–244.6 tok/s** | **194.3 tok/s** | **199.7 tok/s** | `hybrid`: Math/JSON `306.6`, Coding `282.5`, EN Prose `153.6` |
-| Decode `c=8` *(non-Korean 3-cat avg)* | **701.3–733.2 tok/s** | **656.8 tok/s** | — | `hybrid`: Coding `748.6–769.3`, Math/JSON `750.0–788.6` |
-| Decode `c=16` *(non-Korean 3-cat avg)* | **1,068.6–1,088.7 tok/s** | **971.2 tok/s** | — | `hybrid`: mean `66.8–68.0 tok/s/worker` (Math/JSON `1,152–1,168`, Coding `1,145–1,182`) |
-| Decode `c=32` *(non-Korean 3-cat avg)* | **1,492.1 tok/s** | **1,456.5 tok/s** | **1,325.3 tok/s** | `hybrid`: mean `46.6 tok/s/worker` (**Coding `1,597.4`**, **Math/JSON `1,561.9`**, **EN Prose `1,317.1`**) |
-| Decode `c=32` *(Korean-included mixed)* | **1,363.4–1,390.4 tok/s** | **1,316.4 tok/s** | **1,213.9 tok/s** | Separate multilingual reference (`42.6–43.5 tok/s/worker`) |
-| Prefill 8K *(synthetic, ~8.4K tok, exact 40L)* | **9,144.0 tok/s** (`0.922 s`) | **9,160.4 tok/s** (`0.920 s`) | **6,002.9 tok/s** (`1.383 s`) | Exact 40-layer prefill |
-| Prefill 32K *(synthetic, ~33.6K tok, exact 40L)* | **9,008.7 tok/s** (`3.733 s`) | **9,053.8 tok/s** (`3.714 s`) | **8,111.4 tok/s** (`4.074 s`) | Exact 40-layer prefill |
-| Prefill 32K *(natural prose, ~31–37K tok, exact 40L)* | **8,279.3 tok/s** (`3.788 s` warm) | **8,329.0 tok/s** (`36,873` tok) | — | Cold natural `8,191.0 tok/s` |
-| CPU KV offload (`16 GiB`, `/dev/shm`) | **`0.179 s` reload** (`17.1x–25.6x`) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA (`21.5 GB/s` D2H, `exact=True`) |
-| Container RAM / GPU Free VRAM | **128.5–131.2 GiB** (`825–997 MiB` free) | **204.2 GiB** (`437–549 MiB` free) | **20.5 GiB** (`531–643 MiB` free) | `nvme` runs in **20.5 GiB** container RAM (`355 s` warm boot) |
+| Prefill workload | Throughput |
+| :--- | ---: |
+| `SYN_8K` | 13,460.9 tok/s |
+| `SYN_32K` | 15,906.4 tok/s |
+| `NAT_32K` | 14,683.9 tok/s |
 
-Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
-`CODING 49.92` · `MATH_JSON 48.81` · `EN_PROSE 41.16 tok/s/worker` (aggregate **`1,492.1 tok/s`**, `46.63 tok/s/worker`).
-
-Causal Encoder-Decoder (CED) prefill acceleration (`HDLAB_PREFILL_CED_MODE=exact|fast|off`, default `exact`; measured on `v7 hybrid` with `--enable-prefix-caching` and `16 GiB` CPU RAM KV offloading both ON):
-- **`exact` *(default, mathematically exact `2,560`-tok tail)***: `SYN_8K` **`13,342.4 tok/s`** (`0.632 s`), `SYN_32K` **`16,155.7 tok/s`** (`2.082 s`, `1.79x`), `NAT_32K` **`14,793.2 tok/s`** (`2.120 s`, `1.79x`), `8/8` 32K QA + `43K` Needle PASS, `Decode c=32` `1,478.0 tok/s` (zero regression), `0` replay on multi-turn hits (`0.393 s` CPU KV reload), zero cache pollution on mid-prefix branches (`|Δlp0| <= 1.7e-5` vs `off`)
-- **`fast` *(opt-in max speed, `128`-tok tail)***: `SYN_8K` *(11.6K)* **`14,500.3 tok/s`**, `33.6K` **`16,285.6 tok/s`**, `47K` **`16,242.7 tok/s`**, zero cache pollution (`0.383 s` CPU KV reload, `ALL_PASS=True`)
-- **`off` *(opt-in full 40L)***: `SYN_8K` `9,144.0 tok/s`, `SYN_32K` `9,008.7 tok/s`, `NAT_32K` `8,279.3 tok/s`
+GSM8K scored **12/12** at `c=1` and **24/24** at `c=24`. The **32K Needle** test passed, all five prefix-cache branches showed **0% pollution**, and the run recorded **`Xid=0`**.
 
 ---
 
 ## Troubleshooting
 
 - **`io_uring_setup: Operation not permitted (EPERM)`**: Non-`ram` Engram modes require `io_uring`. `compose.yml` sets `security_opt: ["seccomp:unconfined"]` automatically; if using a hardened seccomp profile, allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
-- **High host RAM usage right after startup**: Linux keeps recently read safetensors shards in the OS page cache. Run `/usr/local/bin/drop-model-pagecache "$MODEL_DIR"` (or wait for the launcher's automatic post-health eviction) to reclaim page cache without touching pinned Engram memory.
+- **High host RAM usage right after startup**: Linux keeps recently read safetensors shards in the OS page cache. Run the bundled `drop-model-pagecache` helper against the mounted model directory inside the container (or wait for the launcher's automatic post-health eviction) to reclaim page cache without touching pinned Engram memory.
 - **Multi-socket NUMA slowdown**: Check `nvidia-smi topo -m` and set `CPUSET_CPUS` and `CPUSET_MEMS` in `.env` to the NUMA node directly attached to your 4 GPUs.
 - **CUDA OOM on long prefill (32K-131K)**: Keep `DSV41_PREFILL_CHUNK_REQS=1`, `DSV41_INDEXER_BUF_MULT=6`, and `KV_CACHE_MEMORY=1200000000` (defaults in `compose.yml`, ~376K GPU KV tokens with adaptive verification enabled).
 
