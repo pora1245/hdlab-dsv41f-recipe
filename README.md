@@ -160,7 +160,7 @@ docker compose build
 
 The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, `libsm80_kernels.so`, and `drop-model-pagecache` from source.
 
-Select an `HDLAB_EXTENSIONS_REF` that contains the v8 patches and CUDA sources to reproduce the v8 build. The Dockerfile applies the paged MQA and MLA decode inverse RoPE patches when the selected ref provides them.
+To reproduce the final verified v8 build, select an `HDLAB_EXTENSIONS_REF` that includes Fix #3 (piecewise-graph-safe decode inverse RoPE fusion) and Fix #7 (split-token small-M mHC chain). The recipe defaults to `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1`. The Dockerfile applies the paged MQA and MLA decode inverse RoPE patches when the selected ref provides them.
 
 Optional build overrides:
 
@@ -273,23 +273,33 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ## Verified HDLAB v8 Benchmarks
 
-The v8 run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology) with TP4+EP4, DSpark 5-token adaptive verification, and exact CED prefill. The non-Korean decode average covers English technical prose, Coding, and Math/JSON.
+The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology) with TP4+EP4, DSpark 5-token adaptive verification, and exact CED prefill. The non-Korean decode average covers `CODING`, `MATH_JSON`, and `EN_PROSE`.
 
 | Decode workload | Throughput |
 | :--- | ---: |
-| `c=32` non-Korean average | **1,569.3 tok/s** |
-| `c=32` Coding | 1,704.1 tok/s |
-| `c=32` Math/JSON | 1,639.5 tok/s |
-| `c=8` non-Korean average | 732.0 tok/s |
-| `c=1` non-Korean average | 244.6 tok/s |
+| `c=32` non-Korean average | **1,598.4 tok/s** |
+| `c=32` `CODING` | 1,750.5 tok/s |
+| `c=32` `MATH_JSON` | 1,638.0 tok/s |
+| `c=32` `EN_PROSE` | 1,406.8 tok/s |
+| `c=32` `KR_MIXED` | 1,448.0 tok/s |
+| `c=16` non-Korean average | 1,120.4 tok/s |
+| `c=8` non-Korean average | 722.8 tok/s |
+| `c=1` non-Korean average | 237.2–250.8 tok/s |
 
-| Prefill workload | Throughput |
+| Prefill workload (exact CED) | Throughput |
 | :--- | ---: |
-| `SYN_8K` | 13,460.9 tok/s |
-| `SYN_32K` | 15,906.4 tok/s |
-| `NAT_32K` | 14,683.9 tok/s |
+| `SYN_8K` | 13,421.1 tok/s |
+| `SYN_32K` | 15,985.9 tok/s |
+| `NAT_32K` | 14,653.8 tok/s |
 
-GSM8K scored **12/12** at `c=1` and **24/24** at `c=24`. The **32K Needle** test passed, all five prefix-cache branches showed **0% pollution**, and the run recorded **`Xid=0`**.
+| Quality and safety check | Result |
+| :--- | :--- |
+| GSM8K | **12/12** at `c=1` and **24/24** at `c=24` |
+| 32K Needle | **PASS** at 14,394.0 tok/s |
+| 32K Quality | **8/8 PASS** |
+| CED prefix-cache pollution | **0%** across all five branches |
+| CPU KV offload | `exact=True`, `exact_match=True` |
+| GPU stability | `Xid=0`, `OOM=0` |
 
 ---
 
