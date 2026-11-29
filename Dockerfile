@@ -1,18 +1,20 @@
 # syntax=docker/dockerfile:1.7
-# hdlab-dsv41f-recipe — Transparent From-Source Dockerfile for DeepSeek-V4.1-Flash on SM80+ GPUs
+# hdlab-dsv41f-recipe — Modular Docker Recipe for DeepSeek-V4.1-Flash on SM80+ GPUs
 #
-# Default build: 100% from-source starting from official nvidia/cuda:13.0.0-devel-ubuntu24.04
-#                + pinned upstream vllm-project/vllm commit + pora1245/hdlab-vllm-sm80.
-# Fast rebuild:  pass --build-arg BASE_STAGE=custom-base --build-arg CUSTOM_BASE_IMAGE=<your-vllm-image>
-#                (skips recompiling upstream vLLM C++/CUDA kernels while compiling all HDLAB extensions from source).
-# NVLink SXM:    pass --build-arg ENABLE_PCIE_AR=0
+# Default build (BASE_STAGE=custom-base):
+#   Applies HDLAB Apache-2.0 extensions & SM80 CUDA kernels from source onto a compatible
+#   DeepSeek-V4.1 (vllm/models/deepseek_v4_1) base image passed via CUSTOM_BASE_IMAGE.
+# Optional from-source vLLM stage (BASE_STAGE=vllm-source):
+#   Builds upstream vLLM from source (note: upstream vllm-project/vllm renamed
+#   deepseek_v4_1 -> deepseek_v41 at cf1584f373d0; supply a deepseek_v4_1-layout VLLM_REPO/VLLM_COMMIT).
+# NVLink SXM: pass --build-arg ENABLE_PCIE_AR=0
 
 ARG CUDA_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
 ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
 ARG VLLM_COMMIT=cf1584f373d0
 ARG TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9"
-ARG BASE_STAGE=vllm-source
-ARG CUSTOM_BASE_IMAGE=nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG BASE_STAGE=custom-base
+ARG CUSTOM_BASE_IMAGE=vllm/vllm-openai:latest
 
 # ---------------------------------------------------------------------------
 # Stage 1a: Official CUDA devel + upstream vLLM built from source
@@ -40,7 +42,7 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
       --index-url https://download.pytorch.org/whl/cu130 \
       torch torchvision torchaudio \
     && python3 -m pip install --no-cache-dir --break-system-packages \
-      packaging ninja setuptools wheel cmake triton
+      packaging ninja setuptools setuptools-rust setuptools-scm wheel cmake triton
 
 RUN git clone --filter=blob:none "${VLLM_REPO}" /tmp/vllm-src && \
     cd /tmp/vllm-src && \

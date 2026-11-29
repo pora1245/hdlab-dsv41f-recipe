@@ -258,26 +258,31 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ## Reference Measurements
 
-Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8` 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`, `rows=24..3072`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_LAYER20_PRUNE=0` (100% exact 40-layer prefill), `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 custom CUDA kernels (`libsm80_kernels.so`) + `io_uring` `READ_FIXED`/`FIXED_FILE` cross-chunk Engram prefetch:
+Measured on **4x NVIDIA CMP 170HX (SM80, 80 GiB, asymmetric `128/126/110/108` SMs, PCIe Gen4 x16, single-NUMA `NODE`)**, TP4+EP4, `HDLAB_PCIE_AR_IMPL=auto` (`ce-int8` 1-round `M<=64` + 2-round `3072`-row vectorized block-64 INT8 with 2-bank FIFO ping-pong + fused `q8_begin`/`q8_sync`/`q8_mHC` + `HDLAB_MOE_Q8_EPILOGUE_FUSE=1`, `HDLAB_PCIE_CE_FANOUT=0`, `rows=24..3072`), `HDLAB_PREFILL_TBO=1`, `HDLAB_PREFILL_CAUSAL_EDGE4=1`, `HDLAB_PREFILL_PRUNE_LAYER=0` (100% exact 40-layer prefill), `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, `HDLAB_V2_GREEDY_ARGMAX=1`, `VLLM_MARLIN_USE_ATOMIC_ADD=1`, `HDLAB_ADAPTIVE_VERIFICATION=true`, HDLAB Apache-2.0 SM80 custom CUDA kernels (`libsm80_kernels.so`) + `io_uring` `READ_FIXED`/`FIXED_FILE` cross-chunk Engram prefetch:
 
 Primary decode throughput is measured via exact `usage.completion_tokens` on **3 uniform non-Korean categories** (English technical prose, Coding/algorithms, and Math/structured JSON); Korean-included mixed multilingual throughput is listed separately below.
 
 | Metric | **HDLAB v7 (`hybrid`, `16 GiB KV`)** | **HDLAB v7 (`ram`, `kv=0`)** | **HDLAB v7 (`nvme`, `kv=0`)** | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| GSM8K `c=1` / `c=24` & 37K Needle | **12/12 & 24/24** + PASS | 4/4 sanity PASS | 4/4 sanity PASS | Greedy, `Xid=0`, `0` OOM retries |
-| Decode `c=1` *(non-Korean 3-cat avg)* | **251.7 tok/s** | **194.3 tok/s** | **199.7 tok/s** | `hybrid`: Math/JSON `305.6`, Coding `286.6`, EN Prose `162.9` |
-| Decode `c=8` *(non-Korean 3-cat avg)* | **710.7 tok/s** | **656.8 tok/s** | — | `hybrid`: Coding `764.2`, Math/JSON `743.3` (`93–96 tok/s/worker`) |
-| Decode `c=16` *(non-Korean 3-cat avg)* | **1,066.8 tok/s** | **971.2 tok/s** | — | `hybrid`: mean `66.7 tok/s/worker` (Math/JSON `1,159.8`, Coding `1,151.8`) |
-| Decode `c=32` *(non-Korean 3-cat avg)* | **1,488.2 tok/s** | **1,456.5 tok/s** | **1,325.3 tok/s** | `hybrid`: mean `46.5 tok/s/worker` (**Coding `1,633.1`**, **Math/JSON `1,527.9`**) |
-| Decode `c=32` *(Korean-included mixed)* | **1,366.6 tok/s** | **1,316.4 tok/s** | **1,213.9 tok/s** | Separate multilingual reference (`37.9–42.7 tok/s/worker`) |
-| Prefill 8K *(synthetic, ~8.4K tok)* | **8,452.2 tok/s** (`0.997 s`) | — | **6,002.9 tok/s** (`1.383 s`) | Exact 40-layer prefill |
-| Prefill 32K *(synthetic, ~33.6K tok)* | **8,194.4 tok/s** (`4.104 s`) | — | **8,111.4 tok/s** (`4.074 s`) | Pure `nvme` within `1.0%` of `hybrid` |
-| Prefill 32K *(cold natural, 31,358 tok)* | **7,315.7 tok/s** (`4.286 s`) | — | — | Warm natural `7,340.6 tok/s` |
-| CPU KV offload (`16 GiB`, `/dev/shm`) | **`0.179 s` 32K reload** (`25.6x`) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA (`21.5 GB/s` D2H, `cached=32,512`) |
-| Container RAM / GPU Free VRAM | **128.5–131.2 GiB** (`211–323 MiB` free) | **204.2 GiB** (`437–549 MiB` free) | **20.5 GiB** (`531–643 MiB` free) | `nvme` runs in **20.5 GiB** container RAM (`355 s` warm boot) |
+| GSM8K `c=1` / `c=24` & 37K Needle | **12/12 & 24/24** + PASS (`8,223 tok/s`) | 4/4 sanity PASS | 4/4 sanity PASS | Greedy, `Xid=0`, `0` OOM retries |
+| Decode `c=1` *(non-Korean 3-cat avg)* | **229.2–244.6 tok/s** | **194.3 tok/s** | **199.7 tok/s** | `hybrid`: Math/JSON `306.6`, Coding `282.5`, EN Prose `153.6` |
+| Decode `c=8` *(non-Korean 3-cat avg)* | **701.3–733.2 tok/s** | **656.8 tok/s** | — | `hybrid`: Coding `748.6–769.3`, Math/JSON `750.0–788.6` |
+| Decode `c=16` *(non-Korean 3-cat avg)* | **1,068.6–1,088.7 tok/s** | **971.2 tok/s** | — | `hybrid`: mean `66.8–68.0 tok/s/worker` (Math/JSON `1,152–1,168`, Coding `1,145–1,182`) |
+| Decode `c=32` *(non-Korean 3-cat avg)* | **1,492.1 tok/s** | **1,456.5 tok/s** | **1,325.3 tok/s** | `hybrid`: mean `46.6 tok/s/worker` (**Coding `1,597.4`**, **Math/JSON `1,561.9`**, **EN Prose `1,317.1`**) |
+| Decode `c=32` *(Korean-included mixed)* | **1,363.4–1,390.4 tok/s** | **1,316.4 tok/s** | **1,213.9 tok/s** | Separate multilingual reference (`42.6–43.5 tok/s/worker`) |
+| Prefill 8K *(synthetic, ~8.4K tok, exact 40L)* | **9,144.0 tok/s** (`0.922 s`) | **9,160.4 tok/s** (`0.920 s`) | **6,002.9 tok/s** (`1.383 s`) | Exact 40-layer prefill |
+| Prefill 32K *(synthetic, ~33.6K tok, exact 40L)* | **9,008.7 tok/s** (`3.733 s`) | **9,053.8 tok/s** (`3.714 s`) | **8,111.4 tok/s** (`4.074 s`) | Exact 40-layer prefill |
+| Prefill 32K *(natural prose, ~31–37K tok, exact 40L)* | **8,279.3 tok/s** (`3.788 s` warm) | **8,329.0 tok/s** (`36,873` tok) | — | Cold natural `8,191.0 tok/s` |
+| CPU KV offload (`16 GiB`, `/dev/shm`) | **`0.179 s` reload** (`17.1x–25.6x`) | Disabled (`0`) | Disabled (`0`) | 4x deduplicated replicated MLA (`21.5 GB/s` D2H, `exact=True`) |
+| Container RAM / GPU Free VRAM | **128.5–131.2 GiB** (`825–997 MiB` free) | **204.2 GiB** (`437–549 MiB` free) | **20.5 GiB** (`531–643 MiB` free) | `nvme` runs in **20.5 GiB** container RAM (`355 s` warm boot) |
 
 Per-category `c=32` non-Korean breakdown (`v7 hybrid`, `320` completion tokens × 32 workers = `10,240` tokens per category):
-`CODING 51.03` · `MATH_JSON 47.75` · `EN_PROSE 40.74 tok/s/worker` (aggregate **`1,488.2 tok/s`**, `46.51 tok/s/worker`).
+`CODING 49.92` · `MATH_JSON 48.81` · `EN_PROSE 41.16 tok/s/worker` (aggregate **`1,492.1 tok/s`**, `46.63 tok/s/worker`).
+
+Opt-in intermediate-chunk prefill pruning (`HDLAB_PREFILL_PRUNE_LAYER=0|20..39`, default `0`; 8 identical 32K QA prompts, `--no-enable-prefix-caching`, `temp=0.0`):
+- **`L0` (40L exact, default)**: `8,366.4 tok/s` (`4.105 s`), `QA 8/8`
+- **`L30` (`HDLAB_PREFILL_PRUNE_LAYER=30`)**: `11,194.3 tok/s` (`3.068 s`, `1.34x`), `QA 8/8`, `top1 8/8`, `exact 6/8`
+- **`L20` (`HDLAB_PREFILL_PRUNE_LAYER=20`)**: `16,333.6 tok/s` (`2.103 s`, `1.95x`), `QA 8/8`, `top1 8/8`, `exact 6/8`
 
 ---
 
