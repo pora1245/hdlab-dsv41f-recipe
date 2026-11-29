@@ -111,7 +111,7 @@ DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `2
 On asymmetric-SM GPUs (such as CMP 170HX `128/126/110/108` SMs), HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
 
 - `auto` *(default)*: exports `HDLAB_SM_WEIGHTED_EPLB=1` without forcing `--enable-eplb` (safe on upstream `DeepSeek-V4.1-Flash`, which does not yet register vLLM's `SupportsEplb` / `expert_load_view`).
-- `on`: enables `HDLAB_SM_WEIGHTED_EPLB=1` and passes `--enable-eplb` with `"communicator":"torch_gloo"` (avoids PCIe NIXL/UCX hangs on models implementing `SupportsEplb`).
+- `on`: enables `HDLAB_SM_WEIGHTED_EPLB=1` and passes `--enable-eplb` with `"use_async":false` and `"communicator":"torch_gloo"` (avoids PCIe NIXL/UCX hangs on models implementing `SupportsEplb`).
 - `off`: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
 
 ---
@@ -277,25 +277,27 @@ The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NO
 
 | Decode workload | Throughput |
 | :--- | ---: |
-| `c=32` non-Korean average | **1,598.4 tok/s** |
-| `c=32` `CODING` | 1,750.5 tok/s |
-| `c=32` `MATH_JSON` | 1,638.0 tok/s |
-| `c=32` `EN_PROSE` | 1,406.8 tok/s |
-| `c=32` `KR_MIXED` | 1,448.0 tok/s |
-| `c=16` non-Korean average | 1,120.4 tok/s |
-| `c=8` non-Korean average | 722.8 tok/s |
-| `c=1` non-Korean average | 237.2–250.8 tok/s |
+| `c=32` non-Korean average | **1,627.8 tok/s** |
+| `c=32` `CODING` | 1,757.5 tok/s |
+| `c=32` `MATH_JSON` | 1,723.7 tok/s |
+| `c=32` `EN_PROSE` | 1,402.2 tok/s |
+| `c=32` `KR_MIXED` | 1,467.4 tok/s |
+| `c=16` non-Korean average | 1,134.0 tok/s |
+| `c=8` non-Korean average | 739.6 tok/s |
+| `c=1` non-Korean average | 271.2 tok/s |
+
+At `c=1` with `K=5` speculative tokens, adaptive verification uses the `M=6` CUDA Graph capture bucket and runs at a steady 13.16 ms/step.
 
 | Prefill workload (exact CED) | Throughput |
 | :--- | ---: |
-| `SYN_8K` | 13,421.1 tok/s |
-| `SYN_32K` | 15,985.9 tok/s |
-| `NAT_32K` | 14,653.8 tok/s |
+| `SYN_8K` | 13,215.4 tok/s |
+| `SYN_32K` | 16,264.5 tok/s |
+| `NAT_32K` | 14,660.8 tok/s |
 
 | Quality and safety check | Result |
 | :--- | :--- |
 | GSM8K | **12/12** at `c=1` and **24/24** at `c=24` |
-| 32K Needle | **PASS** at 14,394.0 tok/s |
+| 32K Needle | **PASS** at 13,054.9 tok/s |
 | 32K Quality | **8/8 PASS** |
 | CED prefix-cache pollution | **0%** across all five branches |
 | CPU KV offload | `exact=True`, `exact_match=True` |
