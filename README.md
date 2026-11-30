@@ -19,7 +19,7 @@ Measured end-to-end on **4x SM80 80 GiB PCIe Gen4 x16 GPUs** (CMP 170HX, `NODE` 
 
 ### Decode Throughput (`c=1` to `c=32`)
 
-| Concurrency | Non-Korean Avg | `CODING` | `MATH_JSON` | `EN_PROSE` | `KR_MIXED` | Notes |
+| Concurrency | Average | `CODING` | `MATH_JSON` | `EN_PROSE` | `KR_MIXED` | Notes |
 | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | **`c=32`** | **1,627.8 tok/s** | 1,757.5 | 1,723.7 | 1,402.2 | 1,467.4 | High-concurrency batch serving |
 | **`c=16`** | **1,134.0 tok/s** | — | — | — | — | Balanced multi-user throughput |
