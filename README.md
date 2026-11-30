@@ -77,9 +77,9 @@ DeepSeek-V4.1 uses replicated MLA (`num_kv_heads=1`), so with `patch_offload_dsv
 | :--- | :---: | :---: | :---: | :--- |
 | `0` | 0 GiB | GPU VRAM only (~376K–666K tok) | 64–128 GiB (`nvme` / `balanced`) | Lowest RAM footprint; no CPU reload |
 | `8` | ~8.6 GiB | ~9M tokens | 128–160 GiB | Good for `balanced` / `nvme-cache` on 128 GiB hosts |
-| `16` *(default)* | ~17.2 GiB | ~18.5M tokens (~24x VRAM KV) | 160–256 GiB | Verified: 66K VRAM-evicted prompt reloads in **`0.365 s` TTFT** vs `15.43 s` cold (**42.3x** faster, `20.4 GB/s` H2D) |
+| `16` | ~17.2 GiB | ~18.5M tokens (~24x VRAM KV) | 160–256 GiB | Verified: 66K VRAM-evicted prompt reloads in **`0.365 s` TTFT** vs `15.43 s` cold (**42.3x** faster, `20.4 GB/s` H2D) |
 | `32` / `64` | ~34 / ~69 GiB | ~37M / ~74M tokens | 256–512 GiB | Multi-tenant long-context chat & coding agents |
-| `auto` | Dynamic | Sized from host/cgroup RAM | Any | Computes `(min(MemAvailable, cgroup_max) - engram_est - 24 GiB)` rounded to 8 GiB steps, capped at `64 GiB` (`0` if headroom `< 16 GiB`) |
+| `auto` *(default)* | Dynamic | Sized from host/cgroup RAM | Any | Computes `(min(MemAvailable, cgroup_max) - engram_est - 24 GiB)` rounded to 8 GiB steps, capped at `64 GiB` (`0` if headroom `< 16 GiB`) |
 
 ### 4. Interactive Priority-Exclusive Lane (`HDLAB_PRIORITY_EXCLUSIVE`)
 
@@ -136,7 +136,7 @@ PORT=8000
 # Engram, PCIe & CPU KV presets (see tables above)
 HDLAB_ENGRAM_MODE=hybrid
 HDLAB_PCIE_AR_IMPL=auto
-HDLAB_KV_OFFLOADING_SIZE=16   # 0 (off), auto, or GiB (e.g. 8, 16, 32, 64)
+HDLAB_KV_OFFLOADING_SIZE=auto # 0 (off), auto, or GiB (e.g. 8, 16, 32, 64)
 
 # Interactive priority-exclusive lane (built in by default from feat/priority-exclusive)
 HDLAB_PRIORITY_EXCLUSIVE=1
@@ -160,7 +160,7 @@ docker compose build
 
 The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, `libsm80_kernels.so`, and `drop-model-pagecache` from source.
 
-To reproduce the final verified v8 build, select an `HDLAB_EXTENSIONS_REF` that includes Fix #3 (piecewise-graph-safe decode inverse RoPE fusion) and Fix #7 (split-token small-M mHC chain). The recipe defaults to `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1`. The Dockerfile applies the paged MQA and MLA decode inverse RoPE patches when the selected ref provides them.
+To reproduce the final verified v8 build, select an `HDLAB_EXTENSIONS_REF` with the v8 piecewise-graph-safe decode inverse RoPE fusion and split-token small-M mHC chain (both enabled by default in this recipe via `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1`). The Dockerfile applies the paged MQA, decode inverse RoPE, and priority-exclusive patches (including Anthropic `/v1/messages` priority propagation) when the selected ref provides them.
 
 Optional build overrides:
 
@@ -182,6 +182,115 @@ docker compose logs -f
 *(Prefer plain Docker without Compose? Use `./scripts/run.sh` with the same environment variables.)*
 
 Initial startup loads the 48 shards, repacks weights for Marlin, and captures `FULL` and `PIECEWISE` CUDA graphs (typically ~7-9 minutes on first boot; subsequent boots reuse compiled kernels from `CACHE_DIR`).
+
+---
+
+## Using from Another Project
+
+### Prepare the checkpoint and build the image
+
+Follow [Checkpoint Setup](#checkpoint-setup) to download and verify the model on local NVMe. Set `MODEL_DIR` to the real directory containing the checkpoint index and shards. For a direct Docker bind mount, use `-v /path/to/DeepSeek-V4.1-Flash-1017:/models/model:ro`. A wrapper directory with relative symlinks into an external depot leaves the shard targets outside the mount, so safetensors shard resolution fails inside the container. If the checkpoint directory itself is a symlink, resolve it with `realpath` before mounting.
+
+From the recipe checkout, follow [Quick Start](#quick-start) to copy `.env.example` to `.env`. Add or update these entries and replace `<base-image>` with a vLLM base image that supports DeepSeek-V4.1.
+
+```dotenv
+MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017
+BASE_STAGE=custom-base
+CUSTOM_BASE_IMAGE=<base-image>
+HDLAB_EXTENSIONS_REF=feat/priority-exclusive
+IMAGE=hdlab-dsv41f:v8
+```
+
+```bash
+docker compose build
+docker compose up -d
+```
+
+Use `hdlab-dsv41f:v8` for the versioned image, `hdlab-dsv41f:latest` for the launchers' default tag, or `hdlab:v8-pm` as an explicit tag for the priority-enabled build. Set `IMAGE` to the tag you want before building and launching. To build without the priority lane, set `HDLAB_EXTENSIONS_REF=main` in `.env`.
+
+To start the built image with plain Docker, use the following in place of `docker compose up -d`. The launcher loads the recipe's `.env`, and the command-line environment takes precedence.
+
+```bash
+MODEL_DIR="$(realpath /path/to/DeepSeek-V4.1-Flash-1017)" \
+  IMAGE=hdlab-dsv41f:v8 ./scripts/run.sh
+```
+
+### Hardware and Core Defaults
+
+Use four SM80 or newer NVIDIA GPUs with 80 GiB VRAM each. See [Requirements](#requirements) for host RAM, storage, and software.
+
+| Setting | Default |
+| --- | --- |
+| `HDLAB_ENGRAM_MODE` | `hybrid` |
+| `HDLAB_PCIE_AR_IMPL` | `auto` |
+| `HDLAB_KV_OFFLOADING_SIZE` | `auto` (`16` GiB is a fixed-size option) |
+| `HDLAB_PREFILL_CED_MODE` | `exact` |
+| `HDLAB_ADAPTIVE_VERIFICATION` | `true` |
+| `SPEC_TOKENS` | `5` |
+| `HDLAB_SM80_MID_M_MOE` | `1` (`M=48..192`) |
+| `HDLAB_PAGED_MQA_CUDA` | `1` |
+| `HDLAB_MLA_DECODE_FUSE_INV_ROPE` | `1` |
+| `HDLAB_MHC_MIX_SK_FUSED` | `1` |
+| `HDLAB_MHC_SMALL_M` | `1` |
+| `HDLAB_ROUTER_TOPK_ONLY` | `1` |
+| `HDLAB_MXFP8_ASYM_WAVE` | `0` |
+| `HDLAB_SM_EPLB` | `auto` |
+| `HDLAB_PRIORITY_EXCLUSIVE` | `1` |
+| `HDLAB_PRIORITY_PROXY` | `1` |
+| `MAX_NUM_BATCHED_TOKENS` | `3072` |
+| `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `128` (entrypoint default) |
+| `KV_CACHE_MEMORY` | `1200000000` bytes |
+
+**Required for 80 GiB GPUs:** Keep `MAX_NUM_BATCHED_TOKENS=3072`, `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=128`, and `KV_CACHE_MEMORY=1200000000`. The combination of a `4096` batched-token limit and a `192` MB sparse-indexer logits cap causes CUDA OOM on this configuration.
+
+### Call the API
+
+Use `deepseek-v4.1-flash` for normal requests and `deepseek-v4.1-flash-priority` for interactive requests on a build with the priority proxy enabled. Both examples call each model.
+
+```bash
+for model in deepseek-v4.1-flash deepseek-v4.1-flash-priority; do
+  curl -fsS http://127.0.0.1:8000/v1/chat/completions \
+    -H 'Content-Type: application/json' \
+    --data @- <<JSON
+{
+  "model": "$model",
+  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+  "max_tokens": 64
+}
+JSON
+  printf '\n'
+done
+```
+
+```python
+import json
+from urllib.request import Request, urlopen
+
+url = "http://127.0.0.1:8000/v1/chat/completions"
+for model in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-priority"):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+        "max_tokens": 64,
+    }
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=120) as response:
+        print(model, json.load(response)["choices"][0]["message"]["content"])
+```
+
+The priority-enabled build also propagates request priority through the Anthropic-compatible `/v1/messages` endpoint when the selected ref includes the Anthropic priority patch.
+
+### Stop the server and diagnose common errors
+
+- **Shutdown.** Run `docker compose down -t 20` from the recipe checkout. For a plain Docker launch, replace `<container>` with the container name and run `docker stop -t 20 <container> && docker rm -f <container>`. Allow roughly 25–35 seconds for pinned Engram host memory to release and wait for `nvidia-smi` to show `0 MiB` on the serving GPUs before restarting.
+- **`io_uring` permission errors.** Compose and `run.sh` provide the required seccomp setting for non-`ram` Engram modes. With a custom seccomp profile, allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
+- **Missing safetensors shards.** Check that `MODEL_DIR` points to the real checkpoint and that each shard referenced by the index resolves inside the read-only mount.
+- **NUMA slowdown.** Use `nvidia-smi topo -m` to identify the GPU-local NUMA node. Set `CPUSET_CPUS` and `CPUSET_MEMS` in `.env` and launch with `run.sh` to apply both pinning settings.
+- **CUDA OOM.** Verify the three required 80 GiB settings above. For long-prefill failures, see [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -286,8 +395,6 @@ The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NO
 | `c=8` non-Korean average | 739.6 tok/s |
 | `c=1` non-Korean average | 271.2 tok/s |
 
-At `c=1` with `K=5` speculative tokens, adaptive verification uses the `M=6` CUDA Graph capture bucket and runs at a steady 13.16 ms/step.
-
 | Prefill workload (exact CED) | Throughput |
 | :--- | ---: |
 | `SYN_8K` | 13,215.4 tok/s |
@@ -302,6 +409,14 @@ At `c=1` with `K=5` speculative tokens, adaptive verification uses the `M=6` CUD
 | CED prefix-cache pollution | **0%** across all five branches |
 | CPU KV offload | `exact=True`, `exact_match=True` |
 | GPU stability | `Xid=0`, `OOM=0` |
+
+### Evaluated Default-Off & Deferred Candidates
+
+The evaluation left 1-hop SM P2P push, sibling memcpy, the asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE=0`), Stream-K MoE, 2-microbatch decode TBO, and fixed `K=4` DSpark disabled or unadopted. The 2-hop sentinel butterfly (`M <= 6`), dense-tile BM32/64 MoE, shape-selective `M=128` MXFP8 buckets, and Bounded EPLB remain deferred and off by default. The default `HDLAB_SM_EPLB=auto` leaves explicit EPLB activation opt-in. Bounded EPLB awaits independent cross-review when enabled. [Full microbenchmark tables in the pora1245/hdlab-vllm-sm80 README](https://github.com/pora1245/hdlab-vllm-sm80#readme)
+
+### Known Limitations
+
+At `c=1` with `K=5`, step time held steady at 13.16 ms in the `M=6` CUDA Graph capture bucket. Accepted-token length (`accept_len`) varied across workloads and affected token throughput. The evaluation covered four CMP 170HX SM80 GPUs. SM86, SM89, and SM90 hardware remain unbenchmarked, and the deferred candidates have yet to be tested in four-process full serving.
 
 ---
 
