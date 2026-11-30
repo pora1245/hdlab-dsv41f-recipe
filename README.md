@@ -10,7 +10,7 @@ The recipe compiles the HDLAB extensions from source against a compatible, prepa
 
 Measured end-to-end on **4x SM80 80 GiB PCIe Gen4 x16 GPUs** (CMP 170HX, `NODE` topology, `TP4+EP4`, DSpark 5-token adaptive verification, `exact` CED prefill, `hybrid` Engram, `16 GiB` CPU RAM KV offload):
 
-- **High-throughput batch decode**: **`1,627.8 tok/s`** at `c=32` (`CODING 1,757.5`, `MATH_JSON 1,723.7` — **+9.1–10.1%** over v7 `1,478–1,492 tok/s`)
+- **High-throughput batch decode**: **`1,627.8 tok/s`** at `c=32` (`CODING 1,757.5`, `MATH_JSON 1,723.7`)
 - **Fast interactive single-stream decode**: **`271.2 tok/s`** at `c=1` (`MATH_JSON 350.3`, `CODING 261.2`, steady `13.16 ms/step` with `M=6` CUDA Graph bucket)
 - **Fast long-context prefill**: **`16,265 tok/s`** (`SYN_32K`) / **`14,661 tok/s`** (`NAT_32K`) — **~1.7–1.8x** faster than full 40-layer prefill (`~9,009–9,160 tok/s`) with **0% prefix-cache pollution**
 - **Instant CPU RAM KV reload**: **`0.365 s` TTFT** for a 66K VRAM-evicted prompt vs `15.43 s` cold (**42.3x faster**, `20.4 GB/s` H2D, `exact=True`)
@@ -21,7 +21,7 @@ Measured end-to-end on **4x SM80 80 GiB PCIe Gen4 x16 GPUs** (CMP 170HX, `NODE` 
 
 | Concurrency | Non-Korean Avg | `CODING` | `MATH_JSON` | `EN_PROSE` | `KR_MIXED` | Notes |
 | :---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`c=32`** | **1,627.8 tok/s** | 1,757.5 | 1,723.7 | 1,402.2 | 1,467.4 | +136–150 tok/s (+9.1–10.1%) vs v7 |
+| **`c=32`** | **1,627.8 tok/s** | 1,757.5 | 1,723.7 | 1,402.2 | 1,467.4 | High-concurrency batch serving |
 | **`c=16`** | **1,134.0 tok/s** | — | — | — | — | Balanced multi-user throughput |
 | **`c=8`** | **739.6 tok/s** | 809.3 | — | — | — | Mid-concurrency coding & chat |
 | **`c=1`** | **271.2 tok/s** | 261.2 | 350.3 | 201.9 | 179.3 | `13.16 ms/step` (`M=6` CUDA Graph bucket) |
