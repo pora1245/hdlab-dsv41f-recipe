@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Container entrypoint for hdlab-dsv41f-recipe.
 # Resolves PCIe/NVLink topology (HDLAB_PCIE_AR_IMPL=auto) and optional auto CPU KV
 # cache sizing (HDLAB_KV_OFFLOADING_SIZE=auto), then execs vllm serve.
@@ -10,6 +11,7 @@ HDLAB_CAP_PCIE_AR=1
 HDLAB_CAP_ADAPTIVE_VERIFY=1
 HDLAB_CAP_SM80_KERNELS=1
 HDLAB_CAP_KV_OFFLOAD=1
+HDLAB_CAP_PM_EXCLUSIVE=0
 if [[ -f /opt/hdlab-capabilities.env ]]; then
   # shellcheck disable=SC1091
   source /opt/hdlab-capabilities.env
@@ -45,6 +47,27 @@ case $SM_EPLB in
   *) echo "[hdlab-dsv41f] ERROR: HDLAB_SM_EPLB must be auto, on, or off, got '$SM_EPLB'" >&2; exit 1 ;;
 esac
 
+# Reject values that would otherwise fail minutes into the boot, or silently do something else
+die() { echo "[hdlab-dsv41f] ERROR: $*" >&2; exit 1; }
+case $ENGRAM_MODE in
+  ram|hybrid|balanced|nvme-cache|nvme) ;;
+  *) die "HDLAB_ENGRAM_MODE must be one of ram, hybrid, balanced, nvme-cache, nvme, got '$ENGRAM_MODE'" ;;
+esac
+case $ADAPTIVE_VERIFICATION in
+  true|false) ;;
+  *) die "HDLAB_ADAPTIVE_VERIFICATION must be true or false, got '$ADAPTIVE_VERIFICATION'" ;;
+esac
+case $PCIE_AR_IMPL in
+  auto|off|none|ce|ce-int8|ce-fp8|ce-int8-hier|v2-push|v2-push-warp|v2-push-pairs) ;;
+  *) die "unsupported HDLAB_PCIE_AR_IMPL '$PCIE_AR_IMPL'" ;;
+esac
+[[ $SPEC_TOKENS =~ ^[1-9][0-9]*$ ]] || die "SPEC_TOKENS must be a positive integer, got '$SPEC_TOKENS'"
+[[ $PCIE_AR_MIN_ROWS =~ ^[1-9][0-9]{0,17}$ ]] || die "HDLAB_PCIE_AR_MIN_ROWS must be a positive integer, got '$PCIE_AR_MIN_ROWS'"
+case $(printf '%s' "${HDLAB_PREFILL_CED_MODE:-exact}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]') in
+  exact|fast|off|0|false|none) ;;
+  *) die "HDLAB_PREFILL_CED_MODE must be exact, fast or off, got '${HDLAB_PREFILL_CED_MODE}'" ;;
+esac
+
 PRIORITY_EXCLUSIVE=${HDLAB_PRIORITY_EXCLUSIVE:-1}
 PRIORITY_MAX=${HDLAB_PRIORITY_MAX:--10}
 PRIORITY_MAX_EXCLUSIVE_S=${HDLAB_PRIORITY_MAX_EXCLUSIVE_S:-15}
@@ -52,6 +75,14 @@ PRIORITY_KV_RESERVE_TOKENS=${HDLAB_PRIORITY_KV_RESERVE_TOKENS:-0}
 PRIORITY_PROXY=${HDLAB_PRIORITY_PROXY:-1}
 PRIORITY_MODEL_SUFFIX=${HDLAB_PRIORITY_MODEL_SUFFIX:--priority}
 PRIORITY_UPSTREAM_PORT=${HDLAB_PRIORITY_UPSTREAM_PORT:-18000}
+PM_ENABLED=0
+if [[ $PRIORITY_EXCLUSIVE == 1 && $HDLAB_CAP_PM_EXCLUSIVE == 1 ]]; then
+  [[ $PRIORITY_KV_RESERVE_TOKENS == 0 ]] || die "HDLAB_PRIORITY_KV_RESERVE_TOKENS must be 0 with priority-exclusive scheduling"
+  PM_ENABLED=1
+  if [[ $PRIORITY_PROXY == 1 && ! -f /opt/hdlab/tools/pm_proxy.py ]]; then
+    die "priority proxy is enabled but /opt/hdlab/tools/pm_proxy.py is missing"
+  fi
+fi
 if [[ $PRIORITY_UPSTREAM_PORT == "$PORT" ]]; then
   PRIORITY_UPSTREAM_PORT=$(( PORT + 1 ))
 fi
@@ -130,6 +161,13 @@ if [[ -z $PCIE_AR_MAX_ROWS ]]; then
     PCIE_AR_MAX_ROWS=256
   fi
 fi
+# Same bounds as pcie_ar.ce_row_bounds(); outside them the runtime silently falls back to NCCL
+if [[ $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none ]]; then
+  case $PCIE_AR_IMPL in ce-int8|ce-fp8) ar_limit=4096 ;; *) ar_limit=256 ;; esac
+  if ! [[ $PCIE_AR_MAX_ROWS =~ ^[0-9]{1,18}$ ]] || (( 10#$PCIE_AR_MAX_ROWS < 10#$PCIE_AR_MIN_ROWS || 10#$PCIE_AR_MAX_ROWS > ar_limit )); then
+    die "HDLAB_PCIE_AR_MAX_ROWS must be within HDLAB_PCIE_AR_MIN_ROWS..$ar_limit for $PCIE_AR_IMPL, got '$PCIE_AR_MAX_ROWS'"
+  fi
+fi
 
 if [[ $HDLAB_CAP_KV_OFFLOAD == 0 ]]; then
   if [[ $KV_OFFLOADING_SIZE != 0 && $KV_OFFLOADING_SIZE != auto ]]; then
@@ -192,6 +230,7 @@ export VLLM_DSV41_DECODE_SPLITK="${VLLM_DSV41_DECODE_SPLITK:-1}"
 export DSV41_PREFILL_CHUNK_REQS="${DSV41_PREFILL_CHUNK_REQS:-1}"
 export DSV41_INDEXER_BUF_MULT="${DSV41_INDEXER_BUF_MULT:-6}"
 export HDLAB_PREFILL_CED_MODE="${HDLAB_PREFILL_CED_MODE:-exact}"
+export HDLAB_ADAPTIVE_FASTPATH="${HDLAB_ADAPTIVE_FASTPATH:-1}"
 if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
   export DSV41_MHC_FUSED_MAX="${DSV41_MHC_FUSED_MAX:-8192}"
   export VLLM_MARLIN_USE_ATOMIC_ADD="${VLLM_MARLIN_USE_ATOMIC_ADD:-1}"
@@ -202,6 +241,7 @@ if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
   export HDLAB_SM80_MID_M_MIN="${HDLAB_SM80_MID_M_MIN:-48}"
   export HDLAB_SM80_MID_M_MAX="${HDLAB_SM80_MID_M_MAX:-192}"
   export HDLAB_SM80_MID_M_BUCKETS="${HDLAB_SM80_MID_M_BUCKETS:-}"
+  export HDLAB_SM80_MID_M_BM32="${HDLAB_SM80_MID_M_BM32:-0}"
   export HDLAB_PAGED_MQA_CUDA="${HDLAB_PAGED_MQA_CUDA:-1}"
   export HDLAB_PAGED_MQA_MIN_WIDTH="${HDLAB_PAGED_MQA_MIN_WIDTH:-1024}"
   export HDLAB_MLA_DECODE_FUSE_INV_ROPE="${HDLAB_MLA_DECODE_FUSE_INV_ROPE:-1}"
@@ -211,9 +251,12 @@ if [[ $HDLAB_CAP_SM80_KERNELS != 0 ]]; then
   export HDLAB_MHC_SMALL_M="${HDLAB_MHC_SMALL_M:-1}"
   export HDLAB_ROUTER_TOPK_ONLY="${HDLAB_ROUTER_TOPK_ONLY:-1}"
   export HDLAB_MXFP8_ASYM_WAVE="${HDLAB_MXFP8_ASYM_WAVE:-0}"
+  export HDLAB_MXFP8_SMALL_SM_M128="${HDLAB_MXFP8_SMALL_SM_M128:-1}"
+  export HDLAB_MXFP8_SMALL_SM_TUNE="${HDLAB_MXFP8_SMALL_SM_TUNE:-1}"
   export HDLAB_EPLB_MAX_LAYERS_PER_STEP="${HDLAB_EPLB_MAX_LAYERS_PER_STEP:-4}"
   export HDLAB_EPLB_MAX_SWAPS_PER_LAYER="${HDLAB_EPLB_MAX_SWAPS_PER_LAYER:-2}"
   export HDLAB_EPLB_MIN_IMBALANCE_GAIN="${HDLAB_EPLB_MIN_IMBALANCE_GAIN:-0.05}"
+  export HDLAB_EPLB_KEEP_FUSED_ROUTER="${HDLAB_EPLB_KEEP_FUSED_ROUTER:-1}"
   if [[ $SM_EPLB == off ]]; then
     export HDLAB_SM_WEIGHTED_EPLB="${HDLAB_SM_WEIGHTED_EPLB:-0}"
   else
@@ -243,6 +286,8 @@ if [[ $HDLAB_CAP_PCIE_AR != 0 && $PCIE_AR_IMPL != off && $PCIE_AR_IMPL != none &
   export VLLM_PCIE_AR_CE="$PCIE_AR_IMPL"
   export VLLM_PCIE_AR_CE_MIN_ROWS="$PCIE_AR_MIN_ROWS"
   export VLLM_PCIE_AR_CE_MAX_ROWS="$PCIE_AR_MAX_ROWS"
+  export HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS="${HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS:-0}"
+  export HDLAB_PCIE_AR_BUTTERFLY_GRID="${HDLAB_PCIE_AR_BUTTERFLY_GRID:-16x64}"
 else
   PCIE_AR_IMPL=off
   unset VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC VLLM_PCIE_AR_CE || true
@@ -288,13 +333,11 @@ fi
 # Explicit SM-weighted EPLB opt-in (uses torch_gloo communicator to avoid NIXL/UCX hang on PCIe;
 # requires a model implementing vLLM's SupportsEplb / expert_load_view).
 if [[ $SM_EPLB == on ]]; then
-  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":500,"step_interval":1000,"use_async":false,"communicator":"torch_gloo"}')
+  ARGS+=(--enable-eplb '--eplb-config={"num_redundant_experts":0,"window_size":1000,"step_interval":4000,"use_async":false,"communicator":"torch_gloo"}')
 fi
 
-# Interactive Priority-Exclusive lane (active when built with HDLAB_EXTENSIONS_REF=feat/priority-exclusive)
-PM_PATCHED=0
-if [[ $PRIORITY_EXCLUSIVE == 1 ]] && grep -q "VLLM_PM_EXCLUSIVE" /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py 2>/dev/null; then
-  PM_PATCHED=1
+# Interactive Priority-Exclusive lane, when compiled into the image and enabled at runtime.
+if [[ $PM_ENABLED == 1 ]]; then
   export VLLM_PM_EXCLUSIVE=1
   export VLLM_PM_PRIORITY_MAX="$PRIORITY_MAX"
   export VLLM_PM_MAX_EXCLUSIVE_S="$PRIORITY_MAX_EXCLUSIVE_S"
@@ -302,7 +345,7 @@ if [[ $PRIORITY_EXCLUSIVE == 1 ]] && grep -q "VLLM_PM_EXCLUSIVE" /usr/local/lib/
   ARGS+=(--scheduling-policy=priority)
 fi
 
-if [[ $PM_PATCHED == 1 && $PRIORITY_PROXY == 1 && -f /opt/hdlab/tools/pm_proxy.py ]]; then
+if [[ $PM_ENABLED == 1 && $PRIORITY_PROXY == 1 ]]; then
   # Rewrite --host / --port for internal vLLM upstream and put pm_proxy in front on $HOST:$PORT
   UPSTREAM_ARGS=()
   for a in "${ARGS[@]}"; do
@@ -313,6 +356,19 @@ if [[ $PM_PATCHED == 1 && $PRIORITY_PROXY == 1 && -f /opt/hdlab/tools/pm_proxy.p
     esac
   done
   echo "[hdlab-dsv41f] pm_proxy enabled: http://${HOST}:${PORT} -> http://127.0.0.1:${PRIORITY_UPSTREAM_PORT} (suffix=${PRIORITY_MODEL_SUFFIX}, priority=${PRIORITY_MAX})"
+  # Trap before starting anything, so a stop that arrives during startup still stops both
+  VLLM_PID=""
+  PROXY_PID=""
+  cleanup() {
+    local pids=()
+    [[ -z $PROXY_PID ]] || pids+=("$PROXY_PID")
+    [[ -z $VLLM_PID ]] || pids+=("$VLLM_PID")
+    ((${#pids[@]})) || return 0
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    wait "${pids[@]}" 2>/dev/null || true
+  }
+  trap 'cleanup; exit 143' SIGTERM
+  trap 'cleanup; exit 130' SIGINT
   vllm serve "${UPSTREAM_ARGS[@]}" "$@" &
   VLLM_PID=$!
   PM_PROXY_HOST="$HOST" \
@@ -325,14 +381,9 @@ if [[ $PM_PATCHED == 1 && $PRIORITY_PROXY == 1 && -f /opt/hdlab/tools/pm_proxy.p
   python3 /opt/hdlab/tools/pm_proxy.py &
   PROXY_PID=$!
 
-  cleanup() {
-    kill -TERM "$PROXY_PID" "$VLLM_PID" 2>/dev/null || true
-    wait "$PROXY_PID" "$VLLM_PID" 2>/dev/null || true
-  }
-  trap cleanup SIGTERM SIGINT
-
-  wait -n "$VLLM_PID" "$PROXY_PID"
-  RC=$?
+  # set -e would end the script on a non-zero status before cleanup could stop the other process
+  RC=0
+  wait -n "$VLLM_PID" "$PROXY_PID" || RC=$?
   cleanup
   exit "$RC"
 fi

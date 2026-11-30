@@ -1,15 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
 services:
   hdlab-dsv41f:
     image: ${IMAGE:-hdlab-dsv41f:latest}
     container_name: ${CONTAINER_NAME:-hdlab-dsv41f}
     init: true
+    # vLLM needs time for a clean exit, and pinned Engram host memory takes ~25-35 s to release;
+    # the compose default (10 s) kills the server mid-shutdown.
+    stop_grace_period: 30s
     build:
       context: .
       dockerfile: Dockerfile
       args:
         CUDA_IMAGE: ${CUDA_IMAGE:-nvidia/cuda:13.0.0-devel-ubuntu24.04}
+        VLLM_REPO: ${VLLM_REPO:-https://github.com/vllm-project/vllm.git}
         VLLM_COMMIT: ${VLLM_COMMIT:-cf1584f373d0}
-        HDLAB_EXTENSIONS_REF: ${HDLAB_EXTENSIONS_REF:-feat/priority-exclusive}
+        HDLAB_REPO: ${HDLAB_REPO:-https://github.com/pora1245/hdlab-vllm-sm80.git}
+        HDLAB_EXTENSIONS_REF: ${HDLAB_EXTENSIONS_REF:-ba403e96e661477db44beac006b51b7f983d0470}
+        HDLAB_GIT_SHA:
         BASE_STAGE: ${BASE_STAGE:-custom-base}
         CUSTOM_BASE_IMAGE: ${CUSTOM_BASE_IMAGE:-vllm/vllm-openai:latest}
         ENABLE_SM80_PATCHES: ${ENABLE_SM80_PATCHES:-1}
@@ -19,6 +26,8 @@ services:
         ENABLE_SM80_KERNELS: ${ENABLE_SM80_KERNELS:-1}
         HDLAB_ENABLE_EPLB_PATCH: ${HDLAB_ENABLE_EPLB_PATCH:-auto}
         ENABLE_KV_OFFLOAD_DSV41: ${ENABLE_KV_OFFLOAD_DSV41:-1}
+        ENABLE_PM_EXCLUSIVE: ${ENABLE_PM_EXCLUSIVE:-1}
+        APT_MIRROR: ${APT_MIRROR:-}
     network_mode: host
     ipc: host
     restart: unless-stopped
@@ -86,8 +95,17 @@ services:
       HDLAB_EPLB_MAX_LAYERS_PER_STEP: ${HDLAB_EPLB_MAX_LAYERS_PER_STEP:-4}
       HDLAB_EPLB_MAX_SWAPS_PER_LAYER: ${HDLAB_EPLB_MAX_SWAPS_PER_LAYER:-2}
       HDLAB_EPLB_MIN_IMBALANCE_GAIN: ${HDLAB_EPLB_MIN_IMBALANCE_GAIN:-0.05}
+      HDLAB_MHC_FN_BF16_CACHE: ${HDLAB_MHC_FN_BF16_CACHE:-1}
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: ${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-128}
+      # v8.2 switches (same defaults as scripts/run-hdlab.sh; older HDLAB refs ignore them)
+      HDLAB_SM80_MID_M_BM32: ${HDLAB_SM80_MID_M_BM32:-0}
+      HDLAB_MXFP8_SMALL_SM_M128: ${HDLAB_MXFP8_SMALL_SM_M128:-1}
+      HDLAB_MXFP8_SMALL_SM_TUNE: ${HDLAB_MXFP8_SMALL_SM_TUNE:-1}
+      HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS: ${HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS:-0}
+      HDLAB_PCIE_AR_BUTTERFLY_GRID: ${HDLAB_PCIE_AR_BUTTERFLY_GRID:-16x64}
+      HDLAB_ADAPTIVE_FASTPATH: ${HDLAB_ADAPTIVE_FASTPATH:-1}
+      HDLAB_EPLB_KEEP_FUSED_ROUTER: ${HDLAB_EPLB_KEEP_FUSED_ROUTER:-1}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
-      CUDA_VISIBLE_DEVICES: ${GPU_DEVICES:-0,1,2,3}
       NVIDIA_VISIBLE_DEVICES: ${GPU_DEVICES:-0,1,2,3}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
     deploy:
@@ -95,6 +113,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
+              # The NVIDIA driver joins DeviceIDs with commas for NVIDIA_VISIBLE_DEVICES.
+              device_ids: ["${GPU_DEVICES:-0,1,2,3}"]
               capabilities: [gpu]
     logging:
       driver: json-file

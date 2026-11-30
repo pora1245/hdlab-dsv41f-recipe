@@ -1,39 +1,44 @@
 #!/usr/bin/env bash
-# Quick verification script for a running hdlab-dsv41f server.
+# SPDX-License-Identifier: Apache-2.0
+# Verifies a running hdlab-dsv41f server with tests/verify_all.sh from the HDLAB checkout built
+# into the image (/opt/hdlab), so the checks always match the built extensions. It runs on this
+# host: /health and /v1/models, a deterministic completion, optional GSM8K (GSM8K_FILE, c=1 then
+# c=24), the installed libraries (read inside the container) and the kernel Xid log. Every check
+# ends PASS, FAIL or SKIPPED; an unreadable kernel log is SKIPPED, never "Xid=0".
+# verify_all.sh settings pass through the environment, e.g.
+#   GSM8K_FILE=/path/to/gsm8k.jsonl STRICT=1 ./scripts/verify.sh
 set -euo pipefail
 
-URL=${URL:-http://127.0.0.1:8000}
+CONTAINER_NAME=${CONTAINER_NAME:-hdlab-dsv41f}
+export URL=${URL:-http://127.0.0.1:${PORT:-8000}}
+export CONTAINER=${CONTAINER:-$CONTAINER_NAME}
 
-echo "[1/3] Checking $URL/health ..."
-curl -sf "$URL/health" >/dev/null && echo "  OK"
-
-MODEL_ID=$(curl -sf "$URL/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
-echo "[2/3] Deterministic completion check (model=$MODEL_ID) ..."
-python3 - "$URL" "$MODEL_ID" <<'PY'
-import json, sys, urllib.request
-url, model = sys.argv[1], sys.argv[2]
-req = urllib.request.Request(
-    f"{url}/v1/chat/completions",
-    data=json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": "What is 17 * 23? Reply with just the number."}],
-        "temperature": 0.0,
-        "max_tokens": 128,
-    }).encode(),
-    headers={"Content-Type": "application/json"},
-)
-with urllib.request.urlopen(req, timeout=60) as r:
-    resp = json.loads(r.read().decode())
-txt = resp["choices"][0]["message"].get("content") or ""
-print(f"  Output: {txt.strip()!r}")
-assert "391" in txt, f"Expected 391, got {txt!r}"
-print("  PASS")
-PY
-
-echo "[3/3] Checking kernel NVRM Xid count ..."
-if command -v dmesg >/dev/null 2>&1; then
-  xids=$(dmesg 2>/dev/null | grep -c "NVRM: Xid" || true)
-  echo "  NVRM Xid count: $xids"
-else
-  echo "  dmesg not available (skipped)"
+if [[ -z ${IMAGE:-} ]]; then
+  if ! IMAGE=$(docker container inspect -f '{{.Image}}' "$CONTAINER") || [[ -z $IMAGE ]]; then
+    echo "verify.sh: cannot determine the image of container '$CONTAINER'" >&2
+    exit 1
+  fi
 fi
+export IMAGE
+
+# Compose passes its comma-separated selection as a single DeviceIDs entry.
+# The bundled verifier compares individual entries when checking server overlap.
+if [[ ${GPU_TEST_FORCE:-0} != 1 &&
+      ( ${RUN_PCIE_TEST:-0} == 1 || ${RUN_SM80_KERNEL_TEST:-0} == 1 ) ]]; then
+  if ! assignment=$(docker container inspect -f '{{.State.Running}}{{range .HostConfig.DeviceRequests}}{{range .DeviceIDs}}{{"\n"}}{{.}}{{end}}{{end}}' "$CONTAINER"); then
+    echo "verify.sh: cannot check GPU ownership for container '$CONTAINER'" >&2
+    exit 1
+  fi
+  if [[ $assignment == true$'\n'*','* ]]; then
+    echo "verify.sh: stop container '$CONTAINER' and set CHECK_SERVER=0 before testing its Compose GPUs" >&2
+    exit 1
+  fi
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if ! docker cp "$CONTAINER:/opt/hdlab/tests" "$tmp/" >/dev/null 2>&1 || [[ ! -f $tmp/tests/verify_all.sh ]]; then
+  echo "verify.sh: cannot copy /opt/hdlab/tests from container '$CONTAINER' (is it running?)" >&2
+  exit 1
+fi
+bash "$tmp/tests/verify_all.sh"

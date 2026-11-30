@@ -2,7 +2,7 @@
 
 From-source Docker recipe for serving **DeepSeek-V4.1-Flash** (`MXFP8` linear + `MXFP4` MoE + `Engram`) on 4x PCIe SM80+ GPUs using [HDLAB vLLM extensions](https://github.com/pora1245/hdlab-vllm-sm80).
 
-Everything in this recipe is built from official public base images and readable source/patches — no prebuilt third-party container images or closed binaries are used. By default, this recipe builds against the [`feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive) branch of `hdlab-vllm-sm80` so the interactive priority-exclusive lane is available via `.env` without rebuilding (pass `--build-arg HDLAB_EXTENSIONS_REF=main` if you prefer a build without the priority scheduler patch).
+The recipe compiles the HDLAB extensions from source against a compatible, prepatched DeepSeek-V4.1 vLLM base. It pins the v8.2 extensions to `ba403e96e661477db44beac006b51b7f983d0470` and builds the priority-exclusive scheduler and proxy by default.
 
 ---
 
@@ -10,7 +10,7 @@ Everything in this recipe is built from official public base images and readable
 
 - **GPUs**: 4x NVIDIA GPUs with `SM >= 8.0` and ~80 GiB VRAM each (~320 GiB total VRAM; e.g., 4x CMP 170HX 80 GiB, 4x A100 80 GiB PCIe, 4x H100/H200 PCIe/SXM).
 - **Host RAM**: 64 GiB minimum (`nvme` mode), 128 GiB recommended (`hybrid` / `nvme-cache`), 256+ GiB for full in-RAM Engram (`ram` mode).
-- **Storage**: >= 500 GiB free on an **NVMe SSD** for the 476 GiB checkpoint. Non-`ram` Engram modes read directly from the checkpoint shards via `O_DIRECT` + `io_uring`, so local NVMe is strongly recommended over SATA or network storage.
+- **Storage**: >= 500 GiB free on an **NVMe SSD** for the 476 GiB checkpoint. Non-`ram` Engram modes read directly from the checkpoint shards via `O_DIRECT` and direct Linux `io_uring` syscalls. The Engram extension builds without `liburing-dev`.
 - **Software**: Linux host with NVIDIA driver (`>= 570`), `nvidia-container-toolkit`, Docker Engine + Docker Compose v2.
 
 ---
@@ -21,7 +21,7 @@ This recipe does not distribute model weights. Download the official **DeepSeek-
 
 ```bash
 MODEL_DIR="$(pwd)/DeepSeek-V4.1-Flash-1017"
-huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
   --local-dir "$MODEL_DIR"
 ```
 
@@ -83,7 +83,7 @@ DeepSeek-V4.1 uses replicated MLA (`num_kv_heads=1`), so with `patch_offload_dsv
 
 ### 4. Interactive Priority-Exclusive Lane (`HDLAB_PRIORITY_EXCLUSIVE`)
 
-Included in this recipe by default via [`hdlab-vllm-sm80@feat/priority-exclusive`](https://github.com/pora1245/hdlab-vllm-sm80/tree/feat/priority-exclusive).
+Build with `ENABLE_PM_EXCLUSIVE=1` (default) to install the scheduler patch, Anthropic priority support, offload helper, and proxy from the same extension revision.
 
 When one server handles both background batch jobs (`c=16..32`) and interactive chat requests, normal continuous batching drops interactive decode speed to per-worker batch speed (~30-50 tok/s). Enabling `HDLAB_PRIORITY_EXCLUSIVE=1` temporarily pauses lower-priority batch decoding whenever a high-priority request (`priority <= HDLAB_PRIORITY_MAX`, default `-10`) arrives, allowing interactive turns to run at near `c=1` speed (~210-400+ tok/s) and resuming background workers immediately afterward.
 
@@ -92,9 +92,10 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 | `HDLAB_PRIORITY_EXCLUSIVE` | `1` | `1` enables priority-exclusive preemption (`--scheduling-policy priority`); `0` disables |
 | `HDLAB_PRIORITY_PROXY` | `1` | Runs `pm_proxy.py` on `PORT` in front of internal vLLM so one API URL exposes both normal and `-priority` models; set `0` to expose vLLM directly |
 | `HDLAB_PRIORITY_MODEL_SUFFIX` | `-priority` | Suffix added to `SERVED_NAME` for the priority lane (e.g., `deepseek-v4.1-flash-priority`) |
+| `HDLAB_PRIORITY_UPSTREAM_PORT` | `18000` | Internal loopback port for vLLM when the proxy is enabled |
 | `HDLAB_PRIORITY_MAX` | `-10` | Requests with `priority <= -10` enter the exclusive interactive lane |
-| `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | Max seconds an interactive turn can hold exclusive access before yielding (prevents batch starvation; `0` = no limit) |
-| `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Leave `0` when CPU RAM KV offloading is enabled (evicted 32K/66K context reloads in `0.179–0.365 s` E2E TTFT); set `65536` or `131072` only when running with `HDLAB_KV_OFFLOADING_SIZE=0` |
+| `HDLAB_PRIORITY_MAX_EXCLUSIVE_S` | `15` | After this many seconds of continuous priority work, the batch lane gets one step. Set `0` for an unlimited window. |
+| `HDLAB_PRIORITY_KV_RESERVE_TOKENS` | `0` | Required on the priority-exclusive path, including when CPU KV offloading is disabled |
 
 ### 5. Causal Encoder-Decoder (CED) Prefill Mode (`HDLAB_PREFILL_CED_MODE`)
 
@@ -110,8 +111,8 @@ DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `2
 
 On asymmetric-SM GPUs (such as CMP 170HX `128/126/110/108` SMs), HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
 
-- `auto` *(default)*: exports `HDLAB_SM_WEIGHTED_EPLB=1` without forcing `--enable-eplb` (safe on upstream `DeepSeek-V4.1-Flash`, which does not yet register vLLM's `SupportsEplb` / `expert_load_view`).
-- `on`: enables `HDLAB_SM_WEIGHTED_EPLB=1` and passes `--enable-eplb` with `"use_async":false` and `"communicator":"torch_gloo"` (avoids PCIe NIXL/UCX hangs on models implementing `SupportsEplb`).
+- `auto` *(default)*: exports `HDLAB_SM_WEIGHTED_EPLB=1` without `--enable-eplb`, so nothing is rebalanced.
+- `on`: also passes `--enable-eplb` with HDLAB's bounded DeepSeek-V4.1 EPLB: synchronous expert swaps over `torch_gloo` (PCIe-safe), `window_size` 1000 and `step_interval` 4000. It is opt-in and still under evaluation.
 - `off`: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
 
 ---
@@ -138,7 +139,7 @@ HDLAB_ENGRAM_MODE=hybrid
 HDLAB_PCIE_AR_IMPL=auto
 HDLAB_KV_OFFLOADING_SIZE=auto # 0 (off), auto, or GiB (e.g. 8, 16, 32, 64)
 
-# Interactive priority-exclusive lane (built in by default from feat/priority-exclusive)
+# Interactive priority-exclusive lane (included in the default build)
 HDLAB_PRIORITY_EXCLUSIVE=1
 HDLAB_PRIORITY_PROXY=1
 HDLAB_PRIORITY_MODEL_SUFFIX=-priority
@@ -147,30 +148,35 @@ HDLAB_PRIORITY_MAX_EXCLUSIVE_S=15
 HDLAB_PRIORITY_KV_RESERVE_TOKENS=0
 
 # Optional: pin to the NUMA node attached to your GPUs (check `nvidia-smi topo -m`)
-# CPUSET_CPUS=0-23,48-71
-# CPUSET_MEMS=0
-# MEM_LIMIT=235g
+# CPUSET_CPUS=<gpu-local-cpu-list>
+# CPUSET_MEMS=<gpu-local-numa-node-list>
+# MEM_LIMIT=<memory-limit>
 ```
 
-### 2. Build from source
+### 2. Build the HDLAB extensions
+
+Set `CUSTOM_BASE_IMAGE` in `.env` to a compatible vLLM image, preferably by digest. The base needs Python 3.12, the prepatched `vllm/models/deepseek_v4_1/ampere` layout, and the source anchors expected by the installers. Use a CUDA devel image for the default CUDA modules. For `BASE_STAGE=vllm-source`, provide a compatible `VLLM_REPO` and `VLLM_COMMIT` with the same prerequisites.
 
 ```bash
 docker compose build
 ```
 
-The `Dockerfile` starts from an official NVIDIA CUDA / upstream vLLM base, pulls [HDLAB extensions](https://github.com/pora1245/hdlab-vllm-sm80) (`HDLAB_EXTENSIONS_REF=feat/priority-exclusive` by default), applies the plain-text Apache-2.0 SM80 patches, and compiles `libpcie_ar.so`, `libengram_nvme.so`, `libsm80_kernels.so`, and `drop-model-pagecache` from source.
+The build fetches the exact HDLAB extensions commit and records it in `HDLAB_EXTENSIONS_SHA`, `HDLAB_GIT_SHA`, and the OCI revision label. If the configured remote lacks the pin, set `HDLAB_REPO` to a Git mirror that contains it and is reachable from the builder. For a branch or tag override, also set `HDLAB_GIT_SHA` to its resolved full SHA. The build checks that the fetched revision matches the label.
 
-To reproduce the final verified v8 build, select an `HDLAB_EXTENSIONS_REF` with the v8 piecewise-graph-safe decode inverse RoPE fusion and split-token small-M mHC chain (both enabled by default in this recipe via `HDLAB_MLA_DECODE_FUSE_INV_ROPE=1` and `HDLAB_MHC_SMALL_M=1`). The Dockerfile applies the paged MQA, decode inverse RoPE, and priority-exclusive patches (including Anthropic `/v1/messages` priority propagation) when the selected ref provides them.
-
-Optional build overrides:
+Module 5 applies the SM80 kernel installer first, followed by paged MQA, prefill TBO when PCIe is enabled, inverse RoPE, layer-20 CED, V2 greedy argmax, and the PCIe MoE epilogue. Later installers depend on earlier patch anchors. `HDLAB_ENABLE_EPLB_PATCH=1` makes EPLB installation failures fatal. The default `auto` permits unsupported bases to skip that patch.
 
 ```bash
-# Build without the priority-exclusive scheduler patch (clean main branch)
-docker compose build --build-arg HDLAB_EXTENSIONS_REF=main
+# Build without the priority lane
+docker compose build --build-arg ENABLE_PM_EXCLUSIVE=0
 
 # NVLink SXM nodes (skip PCIe AllReduce)
 docker compose build --build-arg ENABLE_PCIE_AR=0
+
+# Use a nearby Ubuntu mirror
+docker compose build --build-arg APT_MIRROR=https://mirror.example/ubuntu
 ```
+
+`CLEAN_BASE=1` removes legacy artifacts from the final filesystem. Base layers remain part of the image. Use a base cleared for redistribution before publishing the image.
 
 ### 3. Start the server
 
@@ -179,7 +185,7 @@ docker compose up -d
 docker compose logs -f
 ```
 
-*(Prefer plain Docker without Compose? Use `./scripts/run.sh` with the same environment variables.)*
+Set `GPU_DEVICES` to a comma-separated list of four host GPU indices or UUIDs. Compose passes that list to the NVIDIA device reservation and `NVIDIA_VISIBLE_DEVICES`. The plain Docker launcher `./scripts/run.sh` uses `--gpus "device=…"`. CUDA enumerates the exposed devices within the container in PCI bus order.
 
 Initial startup loads the 48 shards, repacks weights for Marlin, and captures `FULL` and `PIECEWISE` CUDA graphs (typically ~7-9 minutes on first boot; subsequent boots reuse compiled kernels from `CACHE_DIR`).
 
@@ -197,8 +203,7 @@ From the recipe checkout, follow [Quick Start](#quick-start) to copy `.env.examp
 MODEL_DIR=/path/to/DeepSeek-V4.1-Flash-1017
 BASE_STAGE=custom-base
 CUSTOM_BASE_IMAGE=<base-image>
-HDLAB_EXTENSIONS_REF=feat/priority-exclusive
-IMAGE=hdlab-dsv41f:v8
+IMAGE=hdlab-dsv41f:v8.2
 ```
 
 ```bash
@@ -206,13 +211,13 @@ docker compose build
 docker compose up -d
 ```
 
-Use `hdlab-dsv41f:v8` for the versioned image, `hdlab-dsv41f:latest` for the launchers' default tag, or `hdlab:v8-pm` as an explicit tag for the priority-enabled build. Set `IMAGE` to the tag you want before building and launching. To build without the priority lane, set `HDLAB_EXTENSIONS_REF=main` in `.env`.
+Set `IMAGE=hdlab-dsv41f:v8.2` before building and launching to use a versioned tag. Both launchers default to `hdlab-dsv41f:latest`. Set `ENABLE_PM_EXCLUSIVE=0` in `.env` to build without the priority lane.
 
 To start the built image with plain Docker, use the following in place of `docker compose up -d`. The launcher loads the recipe's `.env`, and the command-line environment takes precedence.
 
 ```bash
 MODEL_DIR="$(realpath /path/to/DeepSeek-V4.1-Flash-1017)" \
-  IMAGE=hdlab-dsv41f:v8 ./scripts/run.sh
+  IMAGE=hdlab-dsv41f:v8.2 ./scripts/run.sh
 ```
 
 ### Hardware and Core Defaults
@@ -282,11 +287,11 @@ for model in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-priority"):
         print(model, json.load(response)["choices"][0]["message"]["content"])
 ```
 
-The priority-enabled build also propagates request priority through the Anthropic-compatible `/v1/messages` endpoint when the selected ref includes the Anthropic priority patch.
+The priority-enabled build also propagates request priority through the Anthropic-compatible `/v1/messages` endpoint. Direct requests can use the `X-Vllm-Priority` header or the JSON `priority` field.
 
 ### Stop the server and diagnose common errors
 
-- **Shutdown.** Run `docker compose down -t 20` from the recipe checkout. For a plain Docker launch, replace `<container>` with the container name and run `docker stop -t 20 <container> && docker rm -f <container>`. Allow roughly 25–35 seconds for pinned Engram host memory to release and wait for `nvidia-smi` to show `0 MiB` on the serving GPUs before restarting.
+- **Shutdown.** Run `docker compose down -t 30` from the recipe checkout. The service also sets `stop_grace_period: 30s`. With plain Docker, `./scripts/run.sh stop` confirms the container has exited before removing it and waits up to 120 seconds for each assigned GPU to reach at most 100 MiB in use. Pinned Engram host memory can take roughly 25–35 seconds to release. `./scripts/run.sh restart` checks the cache directory and image before stopping the old container.
 - **`io_uring` permission errors.** Compose and `run.sh` provide the required seccomp setting for non-`ram` Engram modes. With a custom seccomp profile, allow `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
 - **Missing safetensors shards.** Check that `MODEL_DIR` points to the real checkpoint and that each shard referenced by the index resolves inside the read-only mount.
 - **NUMA slowdown.** Use `nvidia-smi topo -m` to identify the GPU-local NUMA node. Set `CPUSET_CPUS` and `CPUSET_MEMS` in `.env` and launch with `run.sh` to apply both pinning settings.
@@ -344,10 +349,11 @@ Configure **one** OpenAI base URL (`$SERVER_URL/v1`). Both `deepseek-v4.1-flash`
 
 ### 1. Health & smoke test
 
-Run the bundled smoke-test script (checks `/health`, deterministic completion, and kernel `NVRM: Xid` count):
+The wrapper runs the image's bundled `tests/verify_all.sh` against the server. It checks `/health`, a deterministic completion, the installed libraries, and the kernel `NVRM: Xid` log. Unreadable logs are marked SKIPPED. Set `GSM8K_FILE` to test GSM8K at `c=1` and `c=24`. Optional GPU checks use the server container's image unless you set `IMAGE` explicitly.
 
 ```bash
 URL="$SERVER_URL" ./scripts/verify.sh
+GSM8K_FILE=/path/to/gsm8k.jsonl STRICT=1 ./scripts/verify.sh
 ```
 
 Or check manually with `curl`:
@@ -367,9 +373,13 @@ curl -s "$SERVER_URL/v1/chat/completions" \
 
 ### 2. Verify 4-GPU PCIe collectives (0-bit cross-rank divergence)
 
+Stop the server first (`docker compose stop`) so the test has the four GPUs to itself. The test checks cross-rank bit equality, CUDA-graph replay and accuracy against an FP32 reference for `24..256` rows (and `3072` rows eagerly for `ce-int8`), plus the opt-in butterfly when the build has it. `--help` lists options such as `--rows`. To run this check through the wrapper against the stopped container's image, use `CHECK_SERVER=0 RUN_PCIE_TEST=1 ./scripts/verify.sh`.
+
 ```bash
+docker compose stop
 docker compose run --rm --entrypoint torchrun hdlab-dsv41f \
   --nproc_per_node=4 --standalone /opt/hdlab/tests/test_pcie_hier.py
+docker compose start
 ```
 
 ### 3. Check GPU health
@@ -410,13 +420,25 @@ The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NO
 | CPU KV offload | `exact=True`, `exact_match=True` |
 | GPU stability | `Xid=0`, `OOM=0` |
 
-### Evaluated Default-Off & Deferred Candidates
+### v8.2 runtime switches
 
-The evaluation left 1-hop SM P2P push, sibling memcpy, the asymmetric SM wave formula (`HDLAB_MXFP8_ASYM_WAVE=0`), Stream-K MoE, 2-microbatch decode TBO, and fixed `K=4` DSpark disabled or unadopted. The 2-hop sentinel butterfly (`M <= 6`), dense-tile BM32/64 MoE, shape-selective `M=128` MXFP8 buckets, and Bounded EPLB remain deferred and off by default. The default `HDLAB_SM_EPLB=auto` leaves explicit EPLB activation opt-in. Bounded EPLB awaits independent cross-review when enabled. [Full microbenchmark tables in the pora1245/hdlab-vllm-sm80 README](https://github.com/pora1245/hdlab-vllm-sm80#readme)
+| Setting | Default | Effect |
+| :--- | :---: | :--- |
+| `HDLAB_SM80_MID_M_BM32` | `0` | Opt-in 32-row dense tiles for hot MXFP4 experts |
+| `HDLAB_MXFP8_SMALL_SM_M128` | `1` | Enables the measured `M=97..128` bucket and DSpark schedule on 108/110-SM ranks |
+| `HDLAB_MXFP8_SMALL_SM_TUNE` | `1` | Enables additional small-SM plans when `HDLAB_MXFP8_SMALL_SM_M128=1` |
+| `HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS` | `0` | Opt-in two-hop PCIe butterfly for up to eight rows |
+| `HDLAB_PCIE_AR_BUTTERFLY_GRID` | `16x64` | Launch grid for the butterfly |
+| `HDLAB_ADAPTIVE_FASTPATH` | `1` | Uses CPU-known adaptive verification offsets and the uniform indexer fast path |
+| `HDLAB_EPLB_KEEP_FUSED_ROUTER` | `1` | Keeps the fused router when bounded EPLB is enabled with `HDLAB_SM_EPLB=on` |
+
+The key-stationary MQA launch bound `HDLAB_MQA_KS_MIN_CTAS` is a compile-time constant. It uses four CTAs per SM on SM80 and three on SM86 and SM89.
+
+The v8 benchmark above uses its historical configuration. For the v8.2 switches and their measurement scope, see the [HDLAB extension benchmarks](https://github.com/pora1245/hdlab-vllm-sm80#readme).
 
 ### Known Limitations
 
-At `c=1` with `K=5`, step time held steady at 13.16 ms in the `M=6` CUDA Graph capture bucket. Accepted-token length (`accept_len`) varied across workloads and affected token throughput. The evaluation covered four CMP 170HX SM80 GPUs. SM86, SM89, and SM90 hardware remain unbenchmarked, and the deferred candidates have yet to be tested in four-process full serving.
+At `c=1` with `K=5`, step time held steady at 13.16 ms in the `M=6` CUDA Graph capture bucket. Accepted-token length (`accept_len`) varied across workloads and affected token throughput. The evaluation covered four CMP 170HX SM80 GPUs. SM86, SM89, and SM90 hardware remain unbenchmarked in that evaluation.
 
 ---
 
