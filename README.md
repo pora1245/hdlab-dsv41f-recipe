@@ -158,7 +158,7 @@ DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `2
 On asymmetric-SM GPUs, HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
 
 - `off` *(default)*: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
-- `on`: enables `--enable-eplb` with HDLAB's bounded DeepSeek-V4.1 EPLB (synchronous expert swaps over `torch_gloo`, `window_size` 1000, `step_interval` 4000) **only when visible GPUs have differing SM counts**; ignored on uniform-SM GPUs. Opt-in and still under evaluation.
+- `on`: enables `--enable-eplb` with HDLAB's bounded DeepSeek-V4.1 EPLB (synchronous expert swaps over `torch_gloo`, `window_size` 1000, `step_interval` 4000, fused router kept by default via `HDLAB_EPLB_KEEP_FUSED_ROUTER=1`) **only when visible GPUs have differing SM counts**; ignored on uniform-SM GPUs. Opt-in: live 4-GPU serving with `HDLAB_SM_EPLB=on` + `HDLAB_EPLB_KEEP_FUSED_ROUTER=1` passed `GSM8K 12/12` (`c=32` `1,470.3` vs `1,462.8 tok/s` default `off`, `c=1` `276.9` vs `288.1 tok/s` mean).
 - `auto`: exports `HDLAB_SM_WEIGHTED_EPLB=1` on asymmetric-SM GPUs without passing `--enable-eplb`, so nothing is rebalanced.
 
 ---
@@ -449,6 +449,23 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 | `HDLAB_EPLB_KEEP_FUSED_ROUTER` | `1` | Keeps the fused router when bounded EPLB is enabled with `HDLAB_SM_EPLB=on` |
 
 *(For kernel-level microbenchmarks and hardware coverage notes, see [pora1245/hdlab-vllm-sm80](https://github.com/pora1245/hdlab-vllm-sm80#readme).)*
+
+### Verified v8.2 Serving & Runtime Switch Results (4× CMP 170HX)
+
+Measured on `hdlab-dsv41f:v8` (`4× CMP 170HX` with `[128, 110, 108, 126]` SMs, `NODE` topology, `HDLAB_PRIORITY_EXCLUSIVE=1`, `HDLAB_PRIORITY_PROXY=1`; note `max_num_seqs=32` reserves 1 priority slot so `worker_slots=31`):
+
+- **Default v8.2 full suite (`v6_hybrid_bench.py`)**: `GSM8K c=1` **`12/12`**, `c=24` **`24/24`**, `32K_NEEDLE` **`13,147.0 tok/s`** (`PASS=True`), `SYN_8K r2` **`13,138.6 tok/s`**, `SYN_32K r2` **`16,107.7 tok/s`**, `NAT_32K` **`12,275.0 tok/s`** cold / **`14,694.9 tok/s`** warm; Decode `NONKR_AVG` `c=1` **`269.8`**, `c=8` **`724.4`**, `c=16` **`1,139.0`** (`CODING 1,278.6`), `c=32` **`1,407.2 tok/s`** (`worker_slots=31`), `KR_MIXED c=32` **`1,350.5 tok/s`**. *(Note: in `ds41-gnmac-port:standalone-s9r3`, `CircularBufferManager.find_longest_cache_hit()` returns `0`, keeping `Prefix cache hit rate` at `0.0%` / `cached_tokens=0` in `v8.2` `DOC_A` and repeated-prompt probes; outputs remain exact.)*
+- **Live priority lane (`test_priority_live.py` → `PRIORITY_LANE_LIVE_PASS`)**: Solo OpenAI `-priority` `0.097 s`, solo Anthropic `/v1/messages` (`priority=-10`) `0.174 s`; under `c=16` saturation: OpenAI `-priority` `0.120 s`, Anthropic (`X-Vllm-Priority=-10`) `0.388 s` at **`249.7 tok/s`**, `16/16` background completed (`max_wall=4.21 s`).
+
+| Switch / Test | Configuration | Measured Result | Default Decision |
+| :--- | :--- | :--- | :---: |
+| `HDLAB_ADAPTIVE_FASTPATH` | `1` *(default)* vs `0` (`short_gate_v81`, 3 repeats) | `=1`: `c=1` **`288.1`** mean (**`292.9`** median), `c=32` **`1,462.8 tok/s`** vs `=0`: `283.4` / `282.8`, `1,420.7 tok/s` (**`+10.1` `c=1` median / `+3.0%` `c=32`**) | Keep **`1`** |
+| `HDLAB_SM80_MID_M_BM32` | `1` vs `0` *(default)* | 108-SM kernel: `1.095×` geomean, **`1.466×–1.493×`** `six_hot`; live `=1`: `GSM8K 12/12`, `c=1` `275.6` / `272.9`, `c=32` `1,418.7` vs `=0` **`1,462.8 tok/s`** | Keep **`0`** *(opt-in)* |
+| `HDLAB_SM_EPLB` + `HDLAB_EPLB_KEEP_FUSED_ROUTER` | `on` + `1` vs `off` *(default)* | `logical-id (fused router kept)` (`40` layers, `0.26 s`); `GSM8K 12/12`, `c=1` `276.9` / `279.8`, `c=32` **`1,470.3`** vs `1,462.8 tok/s` (`+0.5%`) | Keep **`off`** *(opt-in)* |
+| `HDLAB_MXFP8_SMALL_SM_M128` + `_TUNE` | `bench_t2_mxfp8_m128.py` (108-SM / 128-SM) | 108-SM `all full RESULT: PASS` (`227/227`, `86/86` parity, `-288.2 µs` `M=16`, **`-970.3 µs` `M=112`**); 128-SM `fallback full RESULT: PASS` (`0` changed plans) | Keep **`1`** |
+| `HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS` + `T9` | `test_pcie_hier.py` & `bench_t3_butterfly.py` | `test_pcie_hier.py`: **`ALL PASS: 21 cases`** (`M=1..8` `exact=True`); `bench_t3_butterfly`: `39.6–54.2 µs` vs `10.3–12.5 µs` FlashInfer `TRUE_RING` (`+263.6% to +341.1%`) | Keep **`0`** |
+
+All GPU runs recorded **`0` new kernel `NVRM: Xid` events** (`474` baseline unchanged) and **`0` OOMs** (`--runtime=nvidia` with `NVIDIA_VISIBLE_DEVICES=1,2,3,4` and UUIDs verified to isolate strictly the 4 compute GPUs).
 
 ---
 
