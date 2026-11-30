@@ -15,7 +15,7 @@ services:
         VLLM_REPO: ${VLLM_REPO:-https://github.com/vllm-project/vllm.git}
         VLLM_COMMIT: ${VLLM_COMMIT:-cf1584f373d0}
         HDLAB_REPO: ${HDLAB_REPO:-https://github.com/pora1245/hdlab-vllm-sm80.git}
-        HDLAB_EXTENSIONS_REF: ${HDLAB_EXTENSIONS_REF:-ba403e96e661477db44beac006b51b7f983d0470}
+        HDLAB_EXTENSIONS_REF: ${HDLAB_EXTENSIONS_REF:-ec6e3a862f47e5c6c9e2ebc291c234429d13735a}
         HDLAB_GIT_SHA:
         BASE_STAGE: ${BASE_STAGE:-custom-base}
         CUSTOM_BASE_IMAGE: ${CUSTOM_BASE_IMAGE:-vllm/vllm-openai:latest}

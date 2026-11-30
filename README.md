@@ -2,7 +2,7 @@
 
 From-source Docker recipe for serving **DeepSeek-V4.1-Flash** (`MXFP8` linear + `MXFP4` MoE + `Engram`) on 4x PCIe SM80+ GPUs using [HDLAB vLLM extensions](https://github.com/pora1245/hdlab-vllm-sm80).
 
-The recipe compiles the HDLAB extensions from source against a compatible, prepatched DeepSeek-V4.1 vLLM base. It pins the v8.2 extensions to `ba403e96e661477db44beac006b51b7f983d0470` and builds the priority-exclusive scheduler and proxy by default.
+The recipe compiles the HDLAB extensions from source against a compatible, prepatched DeepSeek-V4.1 vLLM base. It pins the v8.2 extensions to `ec6e3a862f47e5c6c9e2ebc291c234429d13735a` and builds the priority-exclusive scheduler and proxy by default.
 
 ---
 
