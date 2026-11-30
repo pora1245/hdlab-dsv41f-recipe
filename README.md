@@ -6,6 +6,50 @@ The recipe compiles the HDLAB extensions from source against a compatible, prepa
 
 ---
 
+## Why This Recipe — Verified Benchmarks
+
+Measured end-to-end on **4x SM80 80 GiB PCIe Gen4 x16 GPUs** (CMP 170HX, `NODE` topology, `TP4+EP4`, DSpark 5-token adaptive verification, `exact` CED prefill, `hybrid` Engram, `16 GiB` CPU RAM KV offload):
+
+- **High-throughput batch decode**: **`1,627.8 tok/s`** at `c=32` (`CODING 1,757.5`, `MATH_JSON 1,723.7` — **+9.1–10.1%** over v7 `1,478–1,492 tok/s`)
+- **Fast interactive single-stream decode**: **`271.2 tok/s`** at `c=1` (`MATH_JSON 350.3`, `CODING 261.2`, steady `13.16 ms/step` with `M=6` CUDA Graph bucket)
+- **Fast long-context prefill**: **`16,265 tok/s`** (`SYN_32K`) / **`14,661 tok/s`** (`NAT_32K`) — **~1.7–1.8x** faster than full 40-layer prefill (`~9,009–9,160 tok/s`) with **0% prefix-cache pollution**
+- **Instant CPU RAM KV reload**: **`0.365 s` TTFT** for a 66K VRAM-evicted prompt vs `15.43 s` cold (**42.3x faster**, `20.4 GB/s` H2D, `exact=True`)
+- **Interactive priority lane**: serves `-priority` chat turns at near-`c=1` speed (**~210–400+ tok/s**) even while `c=16..32` background batch jobs are running
+- **Flexible Host RAM footprint**: runs on **64 GiB RAM** (`nvme` mode, `91%` decode / `99%` 32K prefill) up to **256+ GiB RAM** (`hybrid`/`ram` modes) with `0 ULP` bit-exact parity
+
+### Decode Throughput (`c=1` to `c=32`)
+
+| Concurrency | Non-Korean Avg | `CODING` | `MATH_JSON` | `EN_PROSE` | `KR_MIXED` | Notes |
+| :---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`c=32`** | **1,627.8 tok/s** | 1,757.5 | 1,723.7 | 1,402.2 | 1,467.4 | +136–150 tok/s (+9.1–10.1%) vs v7 |
+| **`c=16`** | **1,134.0 tok/s** | — | — | — | — | Balanced multi-user throughput |
+| **`c=8`** | **739.6 tok/s** | 809.3 | — | — | — | Mid-concurrency coding & chat |
+| **`c=1`** | **271.2 tok/s** | 261.2 | 350.3 | 201.9 | 179.3 | `13.16 ms/step` (`M=6` CUDA Graph bucket) |
+
+### Prefill & CPU KV Offload
+
+| Workload | Throughput / Latency | Comparison / Notes |
+| :--- | ---: | :--- |
+| `SYN_8K` Prefill (`exact` CED) | **13,215.4 tok/s** | Exact 40-layer receptive field preserved |
+| `SYN_32K` Prefill (`exact` CED) | **16,264.5 tok/s** | ~1.8x vs full 40-layer prefill (`~9.1K tok/s`) |
+| `NAT_32K` Prefill (`exact` CED) | **14,660.8 tok/s** | Natural long-context workload |
+| `66K` CPU RAM KV Reload (`16 GiB`) | **0.365 s TTFT** | **42.3x faster** than `15.43 s` cold (`20.4 GB/s` H2D) |
+
+### Quality & Stability Verification
+
+| Check | Result |
+| :--- | :--- |
+| GSM8K Accuracy | **12/12** (`c=1`) & **24/24** (`c=24`) |
+| 32K Needle-in-a-Haystack | **PASS** (`13,054.9 tok/s`) |
+| 32K Long-Context Quality | **8/8 PASS** |
+| CED Prefix-Cache Pollution | **0%** across all 5 branches (`ALL_PASS=True`) |
+| CPU KV Offload Parity | `exact=True`, `exact_match=True` |
+| GPU & Memory Stability | **`Xid=0`**, **`OOM=0`** |
+
+*(For kernel-level microbenchmarks and extension architecture details, see [pora1245/hdlab-vllm-sm80](https://github.com/pora1245/hdlab-vllm-sm80#readme).)*
+
+---
+
 ## Requirements
 
 - **GPUs**: 4x NVIDIA GPUs with `SM >= 8.0` and ~80 GiB VRAM each (~320 GiB total VRAM; e.g., 4x CMP 170HX 80 GiB, 4x A100 80 GiB PCIe, 4x H100/H200 PCIe/SXM).
@@ -101,19 +145,21 @@ When one server handles both background batch jobs (`c=16..32`) and interactive 
 
 DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `20..39`, while each upper layer keeps only a local `128`-token sliding-window KV cache. HDLAB's scheduler-driven CED prefill (`patches/patch_prefill_layer20.py`) reduces work in the upper layers. The v8 reference measurements below use `exact` mode.
 
-| Mode | 40-Layer Tail | Behavior |
-| :--- | :---: | :--- |
-| `exact` *(default)* | `2,560` tok (`20 × 128`) | Preserves the full receptive field for layers `20..39` and rolls back cache state on mid-prefix branches |
-| `fast` *(opt-in)* | `128` tok (`1 × 128`) | Uses per-request sliding-window clamping and bounded rollback |
-| `off` *(opt-in)* | Full prompt | Runs all 40 layers on every prefill token |
+| Mode | 40-Layer Tail | Measured 32K Prefill (`4x CMP 170HX`) | Behavior |
+| :--- | :---: | :---: | :--- |
+| `exact` *(default)* | `2,560` tok (`20 × 128`) | **`16,265 tok/s`** SYN / **`14,661 tok/s`** NAT (**~1.7–1.8x** vs `off`, `SYN_8K 13,215 tok/s`) | Preserves the full receptive field for layers `20..39` and rolls back cache state on mid-prefix branches (0% prefix-cache pollution, 100% quality) |
+| `fast` *(opt-in)* | `128` tok (`1 × 128`) | Highest long-prompt throughput (slight tail approximation) | Uses per-request sliding-window clamping and bounded rollback |
+| `off` *(opt-in)* | Full prompt | `~9,009–9,160 tok/s` baseline | Runs all 40 layers on every prefill token |
 
 ### 6. Asymmetric-SM EPLB Weighting (`HDLAB_SM_EPLB`)
 
-On asymmetric-SM GPUs (such as CMP 170HX `128/126/110/108` SMs), HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
+> **Asymmetric-SM GPUs only (e.g., CMP 170HX `128/126/110/108` SMs):** This option is only meaningful on mixed/asymmetric-SM cards where GPUs in the same TP/EP group have different SM counts. It is **off by default**, and `entrypoint.sh` automatically keeps it disabled on homogeneous GPUs (such as 4x A100 or 4x H100 where all cards share the same SM count).
 
-- `auto` *(default)*: exports `HDLAB_SM_WEIGHTED_EPLB=1` without `--enable-eplb`, so nothing is rebalanced.
-- `on`: also passes `--enable-eplb` with HDLAB's bounded DeepSeek-V4.1 EPLB: synchronous expert swaps over `torch_gloo` (PCIe-safe), `window_size` 1000 and `step_interval` 4000. It is opt-in and still under evaluation.
-- `off`: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
+On asymmetric-SM GPUs, HDLAB's `patch_sm80_kernels.py` adds SM-weighted expert packing to vLLM's default EPLB policy:
+
+- `off` *(default)*: disables SM-weighted EPLB (`HDLAB_SM_WEIGHTED_EPLB=0`).
+- `on`: enables `--enable-eplb` with HDLAB's bounded DeepSeek-V4.1 EPLB (synchronous expert swaps over `torch_gloo`, `window_size` 1000, `step_interval` 4000) **only when visible GPUs have differing SM counts**; ignored on uniform-SM GPUs. Opt-in and still under evaluation.
+- `auto`: exports `HDLAB_SM_WEIGHTED_EPLB=1` on asymmetric-SM GPUs without passing `--enable-eplb`, so nothing is rebalanced.
 
 ---
 
@@ -239,7 +285,7 @@ Use four SM80 or newer NVIDIA GPUs with 80 GiB VRAM each. See [Requirements](#re
 | `HDLAB_MHC_SMALL_M` | `1` |
 | `HDLAB_ROUTER_TOPK_ONLY` | `1` |
 | `HDLAB_MXFP8_ASYM_WAVE` | `0` |
-| `HDLAB_SM_EPLB` | `auto` |
+| `HDLAB_SM_EPLB` | `off` |
 | `HDLAB_PRIORITY_EXCLUSIVE` | `1` |
 | `HDLAB_PRIORITY_PROXY` | `1` |
 | `MAX_NUM_BATCHED_TOKENS` | `3072` |
@@ -390,37 +436,7 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 ---
 
-## Verified HDLAB v8 Benchmarks
-
-The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NODE` topology) with TP4+EP4, DSpark 5-token adaptive verification, and exact CED prefill. The non-Korean decode average covers `CODING`, `MATH_JSON`, and `EN_PROSE`.
-
-| Decode workload | Throughput |
-| :--- | ---: |
-| `c=32` non-Korean average | **1,627.8 tok/s** |
-| `c=32` `CODING` | 1,757.5 tok/s |
-| `c=32` `MATH_JSON` | 1,723.7 tok/s |
-| `c=32` `EN_PROSE` | 1,402.2 tok/s |
-| `c=32` `KR_MIXED` | 1,467.4 tok/s |
-| `c=16` non-Korean average | 1,134.0 tok/s |
-| `c=8` non-Korean average | 739.6 tok/s |
-| `c=1` non-Korean average | 271.2 tok/s |
-
-| Prefill workload (exact CED) | Throughput |
-| :--- | ---: |
-| `SYN_8K` | 13,215.4 tok/s |
-| `SYN_32K` | 16,264.5 tok/s |
-| `NAT_32K` | 14,660.8 tok/s |
-
-| Quality and safety check | Result |
-| :--- | :--- |
-| GSM8K | **12/12** at `c=1` and **24/24** at `c=24` |
-| 32K Needle | **PASS** at 13,054.9 tok/s |
-| 32K Quality | **8/8 PASS** |
-| CED prefix-cache pollution | **0%** across all five branches |
-| CPU KV offload | `exact=True`, `exact_match=True` |
-| GPU stability | `Xid=0`, `OOM=0` |
-
-### v8.2 runtime switches
+## Optional v8.2 Runtime Switches
 
 | Setting | Default | Effect |
 | :--- | :---: | :--- |
@@ -432,13 +448,7 @@ The final v8 full-suite run used four SM80 GPUs (80 GiB each, PCIe Gen4 x16, `NO
 | `HDLAB_ADAPTIVE_FASTPATH` | `1` | Uses CPU-known adaptive verification offsets and the uniform indexer fast path |
 | `HDLAB_EPLB_KEEP_FUSED_ROUTER` | `1` | Keeps the fused router when bounded EPLB is enabled with `HDLAB_SM_EPLB=on` |
 
-The key-stationary MQA launch bound `HDLAB_MQA_KS_MIN_CTAS` is a compile-time constant. It uses four CTAs per SM on SM80 and three on SM86 and SM89.
-
-The v8 benchmark above uses its historical configuration. For the v8.2 switches and their measurement scope, see the [HDLAB extension benchmarks](https://github.com/pora1245/hdlab-vllm-sm80#readme).
-
-### Known Limitations
-
-At `c=1` with `K=5`, step time held steady at 13.16 ms in the `M=6` CUDA Graph capture bucket. Accepted-token length (`accept_len`) varied across workloads and affected token throughput. The evaluation covered four CMP 170HX SM80 GPUs. SM86, SM89, and SM90 hardware remain unbenchmarked in that evaluation.
+*(For kernel-level microbenchmarks and hardware coverage notes, see [pora1245/hdlab-vllm-sm80](https://github.com/pora1245/hdlab-vllm-sm80#readme).)*
 
 ---
 

@@ -41,11 +41,26 @@ PCIE_AR_MAX_ROWS=${HDLAB_PCIE_AR_MAX_ROWS:-}
 
 KV_OFFLOADING_SIZE=${HDLAB_KV_OFFLOADING_SIZE:-auto}
 KV_OFFLOADING_BACKEND=${HDLAB_KV_OFFLOADING_BACKEND:-native}
-SM_EPLB=${HDLAB_SM_EPLB:-auto}
+SM_EPLB=${HDLAB_SM_EPLB:-off}
 case $SM_EPLB in
   auto|on|off) ;;
   *) echo "[hdlab-dsv41f] ERROR: HDLAB_SM_EPLB must be auto, on, or off, got '$SM_EPLB'" >&2; exit 1 ;;
 esac
+
+# Asymmetric-SM EPLB is only applicable to heterogeneous-SM GPUs (e.g., CMP 170HX 128/126/110/108 SMs).
+if [[ $SM_EPLB != off ]]; then
+  _SM_UNIQUE=$(python3 -c '
+import torch
+if not torch.cuda.is_available():
+    print(0)
+else:
+    print(len({torch.cuda.get_device_properties(i).multi_processor_count for i in range(torch.cuda.device_count())}))
+' 2>/dev/null || echo 0)
+  if [[ $_SM_UNIQUE -le 1 ]]; then
+    echo "[hdlab-dsv41f] Uniform SM count detected across visible GPUs; forcing HDLAB_SM_EPLB=off (asymmetric-SM GPUs only)"
+    SM_EPLB=off
+  fi
+fi
 
 # Reject values that would otherwise fail minutes into the boot, or silently do something else
 die() { echo "[hdlab-dsv41f] ERROR: $*" >&2; exit 1; }
