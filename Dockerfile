@@ -76,7 +76,7 @@ FROM ${CUSTOM_BASE_IMAGE} AS custom-base
 FROM ${BASE_STAGE} AS final
 
 ARG HDLAB_REPO=https://github.com/pora1245/hdlab-vllm-sm80.git
-ARG HDLAB_EXTENSIONS_REF=7b6344632ffb87d61faa10a7accfc79be421048d
+ARG HDLAB_EXTENSIONS_REF=183cc5fe949652af796d8eb83a95c3fd9fc1343e
 ARG HDLAB_GIT_SHA=${HDLAB_EXTENSIONS_REF}
 ARG ENABLE_SM80_PATCHES=1
 ARG ENABLE_ENGRAM_NVME=1
@@ -194,6 +194,7 @@ RUN if [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ]; then \
       test -f /opt/hdlab/patches/patch_offload_dsv41.py && \
       python3 -B /opt/hdlab/patches/patch_offload_dsv41.py && \
       python3 -m py_compile \
+        /usr/local/lib/python3.12/dist-packages/vllm/v1/core/single_type_kv_cache_manager.py \
         /usr/local/lib/python3.12/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py \
         /usr/local/lib/python3.12/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py; \
     fi
