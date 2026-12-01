@@ -2,7 +2,7 @@
 
 From-source Docker recipe for serving **DeepSeek-V4.1-Flash** (`MXFP8` linear + `MXFP4` MoE + `Engram`) on 4x PCIe SM80+ GPUs using [HDLAB vLLM extensions](https://github.com/pora1245/hdlab-vllm-sm80).
 
-The recipe compiles the HDLAB extensions from source against a compatible, prepatched DeepSeek-V4.1 vLLM base. It pins the v8.2 extensions to `ec6e3a862f47e5c6c9e2ebc291c234429d13735a` and builds the priority-exclusive scheduler and proxy by default.
+The recipe compiles the HDLAB extensions from source against a compatible, prepatched DeepSeek-V4.1 vLLM base. It pins the v8.2 extensions to `183cc5fe949652af796d8eb83a95c3fd9fc1343e` (including CED async/offload prefix-cache and EAGLE+SWA sparse-retention alignment fixes) and builds the priority-exclusive scheduler and proxy by default.
 
 ---
 
@@ -115,13 +115,13 @@ Check your GPU interconnect with `nvidia-smi topo -m`:
 
 ### 3. CPU RAM KV Cache Offloading (`HDLAB_KV_OFFLOADING_SIZE`)
 
-DeepSeek-V4.1 uses replicated MLA (`num_kv_heads=1`), so with `patch_offload_dsv41.py` all 4 TP ranks share a single deduplicated `/dev/shm` mmap (4x capacity per GiB) while skipping non-offloadable `CircularBufferSpec` compressor groups cleanly. Adjust `HDLAB_KV_OFFLOADING_SIZE` in `.env` (or pass it on the command line to `./scripts/run.sh`) to trade host RAM for long-context prefix retention:
+DeepSeek-V4.1 uses replicated MLA (`num_kv_heads=1`), so with `patch_offload_dsv41.py` all 4 TP ranks share a single deduplicated `/dev/shm` mmap (4x capacity per GiB), skip non-offloadable `CircularBufferSpec` compressor groups cleanly, retain EAGLE sparse-retention exact-replay boundaries in `SlidingWindowManager`, and enforce chunk alignment in `OffloadingConnectorScheduler` across all prompt lengths (`pt % 128`). Adjust `HDLAB_KV_OFFLOADING_SIZE` in `.env` (or pass it on the command line to `./scripts/run.sh`) to trade host RAM for long-context prefix retention:
 
 | `HDLAB_KV_OFFLOADING_SIZE` | Host RAM Added (`/dev/shm`) | Approx. Offloaded Capacity | Recommended Host RAM (`hybrid` Engram) | Notes |
 | :--- | :---: | :---: | :---: | :--- |
 | `0` | 0 GiB | GPU VRAM only (~376K–666K tok) | 64–128 GiB (`nvme` / `balanced`) | Lowest RAM footprint; no CPU reload |
 | `8` | ~8.6 GiB | ~9M tokens | 128–160 GiB | Good for `balanced` / `nvme-cache` on 128 GiB hosts |
-| `16` | ~17.2 GiB | ~18.5M tokens (~24x VRAM KV) | 160–256 GiB | Verified: 66K VRAM-evicted prompt reloads in **`0.365 s` TTFT** vs `15.43 s` cold (**42.3x** faster, `20.4 GB/s` H2D) |
+| `16` | ~17.2 GiB | ~18.5M tokens (~24x VRAM KV) | 160–256 GiB | Verified: `38.8K` (`pt=38,787`, `%128=3`) VRAM-evicted prompt reloads in **`0.300 s`** (`10.88x` vs `3.269 s` cold, `exact_match=True`); `v7` `66K` prompt reloads in **`0.365 s` TTFT** vs `15.43 s` cold (**42.3x** faster, `20.4 GB/s` H2D) |
 | `32` / `64` | ~34 / ~69 GiB | ~37M / ~74M tokens | 256–512 GiB | Multi-tenant long-context chat & coding agents |
 | `auto` *(default)* | Dynamic | Sized from host/cgroup RAM | Any | Computes `(min(MemAvailable, cgroup_max) - engram_est - 24 GiB)` rounded to 8 GiB steps, capped at `64 GiB` (`0` if headroom `< 16 GiB`) |
 
@@ -147,7 +147,7 @@ DeepSeek-V4.1-Flash shares layer 20's main KV & indexer-K cache across layers `2
 
 | Mode | 40-Layer Tail | Measured 32K Prefill (`4x CMP 170HX`) | Behavior |
 | :--- | :---: | :---: | :--- |
-| `exact` *(default)* | `2,560` tok (`20 × 128`) | **`16,265 tok/s`** SYN / **`14,661 tok/s`** NAT (**~1.7–1.8x** vs `off`, `SYN_8K 13,215 tok/s`) | Preserves the full receptive field for layers `20..39` and rolls back cache state on mid-prefix branches (0% prefix-cache pollution, 100% quality) |
+| `exact` *(default)* | `2,560` tok (`20 × 128`, `+128` EAGLE pad -> `2,688`) | **`16,265 tok/s`** SYN / **`14,661 tok/s`** NAT (**~1.7–1.8x** vs `off`, `SYN_8K 13,215 tok/s`) | Preserves the full receptive field for layers `20..39`, stamps verified local/CPU-offloaded SWA hashes across async scheduling, and rolls back cache state on mid-prefix branches (0% prefix-cache pollution, 100% quality) |
 | `fast` *(opt-in)* | `128` tok (`1 × 128`) | Highest long-prompt throughput (slight tail approximation) | Uses per-request sliding-window clamping and bounded rollback |
 | `off` *(opt-in)* | Full prompt | `~9,009–9,160 tok/s` baseline | Runs all 40 layers on every prefill token |
 
@@ -454,8 +454,9 @@ sudo dmesg | grep -i "NVRM: Xid" | wc -l   # Expected: 0
 
 Measured on `hdlab-dsv41f:v8` (`4× CMP 170HX` with `[128, 110, 108, 126]` SMs, `NODE` topology, `HDLAB_PRIORITY_EXCLUSIVE=1`, `HDLAB_PRIORITY_PROXY=1`; note `max_num_seqs=32` reserves 1 priority slot so `worker_slots=31`):
 
-- **Default v8.2 full suite (`v6_hybrid_bench.py`)**: `GSM8K c=1` **`12/12`**, `c=24` **`24/24`**, `32K_NEEDLE` **`13,147.0 tok/s`** (`PASS=True`), `SYN_8K r2` **`13,138.6 tok/s`**, `SYN_32K r2` **`16,107.7 tok/s`**, `NAT_32K` **`12,275.0 tok/s`** cold / **`14,694.9 tok/s`** warm; Decode `NONKR_AVG` `c=1` **`269.8`**, `c=8` **`724.4`**, `c=16` **`1,139.0`** (`CODING 1,278.6`), `c=32` **`1,407.2 tok/s`** (`worker_slots=31`), `KR_MIXED c=32` **`1,350.5 tok/s`**. *(Note: in `ds41-gnmac-port:standalone-s9r3`, `CircularBufferManager.find_longest_cache_hit()` returns `0`, keeping `Prefix cache hit rate` at `0.0%` / `cached_tokens=0` in `v8.2` `DOC_A` and repeated-prompt probes; outputs remain exact.)*
-- **Live priority lane (`test_priority_live.py` → `PRIORITY_LANE_LIVE_PASS`)**: Solo OpenAI `-priority` `0.097 s`, solo Anthropic `/v1/messages` (`priority=-10`) `0.174 s`; under `c=16` saturation: OpenAI `-priority` `0.120 s`, Anthropic (`X-Vllm-Priority=-10`) `0.388 s` at **`249.7 tok/s`**, `16/16` background completed (`max_wall=4.21 s`).
+- **Default v8.2 full suite (`v6_hybrid_bench.py`)**: `GSM8K c=1` **`12/12`**, `c=24` **`24/24`**, `32K_NEEDLE` **`13,147.0 tok/s`** (`PASS=True`), `SYN_8K r2` **`13,138.6 tok/s`**, `SYN_32K r2` **`16,107.7 tok/s`**, `NAT_32K` **`12,275.0 tok/s`** cold / **`14,694.9 tok/s`** warm; Decode `NONKR_AVG` `c=1` **`269.8`**, `c=8` **`724.4`**, `c=16` **`1,139.0`** (`CODING 1,278.6`), `c=32` **`1,407.2 tok/s`** (`worker_slots=31`), `KR_MIXED c=32` **`1,350.5 tok/s`**.
+- **Prefix-cache & CPU RAM KV offload verification (`16 GiB`, `HDLAB_PREFILL_CED_MODE=exact`)**: Short repeats (`608`/`1024` tok) and cliff sweep (`pt=256..290` across `pt % 128 in 0..34`) hit consistently across OpenAI (`/v1/completions`, `/v1/chat/completions`) and Anthropic (`/v1/messages`, `cache_read_input_tokens=256`). On `38.8K` `DOC_A` (`pt=38,787`, `pt % 128 = 3`): cold **`3.269 s`** (`11,864.8 tok/s`) → GPU hit **`0.296 s`** (`cached=38,656`, **`11.05x`**, `exact=True`) → after `13×34K` (~442K token) eviction flood, CPU RAM offload reload in **`0.300 s`** (`129,117.6 tok/s`, `cached=38,656`, **`10.88x`**, `exact_match=True`, `293.1 MB` H2D in `15.3 ms`) → post-reload GPU hit **`0.243 s`** (`cached=38,656`, **`13.44x`**, `exact=True`). Mid-prefix `20K` branch (`pt=20,067`) passed with `0%` SWA pollution and `GSM8K c=1` passed **`12/12`**.
+- **Live priority lane (`test_priority_live.py` → `PRIORITY_LANE_LIVE_PASS`)**: Solo OpenAI `-priority` `0.096–0.097 s`, solo Anthropic `/v1/messages` (`priority=-10`) `0.136–0.174 s`; under `c=16` saturation: OpenAI `-priority` `HTTP 200` (`0.120–1.322 s`), Anthropic (`X-Vllm-Priority=-10`) `0.373–0.388 s` at **`249.7–254.8 tok/s`**, `16/16` background completed.
 
 | Switch / Test | Configuration | Measured Result | Default Decision |
 | :--- | :--- | :--- | :---: |
@@ -465,7 +466,7 @@ Measured on `hdlab-dsv41f:v8` (`4× CMP 170HX` with `[128, 110, 108, 126]` SMs, 
 | `HDLAB_MXFP8_SMALL_SM_M128` + `_TUNE` | `bench_t2_mxfp8_m128.py` (108-SM / 128-SM) | 108-SM `all full RESULT: PASS` (`227/227`, `86/86` parity, `-288.2 µs` `M=16`, **`-970.3 µs` `M=112`**); 128-SM `fallback full RESULT: PASS` (`0` changed plans) | Keep **`1`** |
 | `HDLAB_PCIE_AR_BUTTERFLY_MAX_ROWS` + `T9` | `test_pcie_hier.py` & `bench_t3_butterfly.py` | `test_pcie_hier.py`: **`ALL PASS: 21 cases`** (`M=1..8` `exact=True`); `bench_t3_butterfly`: `39.6–54.2 µs` vs `10.3–12.5 µs` FlashInfer `TRUE_RING` (`+263.6% to +341.1%`) | Keep **`0`** |
 
-All GPU runs recorded **`0` new kernel `NVRM: Xid` events** (`474` baseline unchanged) and **`0` OOMs** (`--runtime=nvidia` with `NVIDIA_VISIBLE_DEVICES=1,2,3,4` and UUIDs verified to isolate strictly the 4 compute GPUs).
+All GPU runs recorded **`0` new kernel `NVRM: Xid` events** (`XID_COUNT=0` across all verification runs) and **`0` OOMs** (`--runtime=nvidia` with `NVIDIA_VISIBLE_DEVICES=1,2,3,4` and UUIDs verified to isolate strictly the 4 compute GPUs).
 
 ---
 
