@@ -42,3 +42,29 @@ if ! docker cp "$CONTAINER:/opt/hdlab/tests" "$tmp/" >/dev/null 2>&1 || [[ ! -f 
   exit 1
 fi
 bash "$tmp/tests/verify_all.sh"
+
+# v10 Recipe checks: verify 32+1 /v1/models exposure and /v1/admin/kv/status endpoint
+python3 - "$URL" <<'PY'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+base = sys.argv[1].rstrip("/")
+with urllib.request.urlopen(f"{base}/v1/models", timeout=10) as r:
+    models = sorted(m["id"] for m in json.loads(r.read())["data"])
+has_priority = any(m.endswith("-priority") for m in models)
+if len(models) != 2 or not has_priority:
+    raise SystemExit(f"verify.sh: expected 2 models (worker + -priority), got {models}")
+print(f"verify.sh: /v1/models 32+1 PASS -> {models}")
+
+try:
+    with urllib.request.urlopen(f"{base}/v1/admin/kv/status", timeout=10) as r:
+        st = json.loads(r.read())
+    print(f"verify.sh: /v1/admin/kv/status PASS -> keys={sorted(st.keys())}")
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        print("verify.sh: /v1/admin/kv/status SKIPPED (proxy admin disabled or KV offload off)")
+    else:
+        raise
+PY

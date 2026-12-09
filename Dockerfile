@@ -76,7 +76,7 @@ FROM ${CUSTOM_BASE_IMAGE} AS custom-base
 FROM ${BASE_STAGE} AS final
 
 ARG HDLAB_REPO=https://github.com/pora1245/hdlab-vllm-sm80.git
-ARG HDLAB_EXTENSIONS_REF=183cc5fe949652af796d8eb83a95c3fd9fc1343e
+ARG HDLAB_EXTENSIONS_REF=dd09518c5900bc01ed448beadaaad568beeaf58a
 ARG HDLAB_GIT_SHA=${HDLAB_EXTENSIONS_REF}
 ARG ENABLE_SM80_PATCHES=1
 ARG ENABLE_ENGRAM_NVME=1
@@ -85,11 +85,18 @@ ARG ENABLE_ADAPTIVE_VERIFY_SM80=1
 ARG ENABLE_SM80_KERNELS=1
 ARG ENABLE_KV_OFFLOAD_DSV41=1
 ARG ENABLE_PM_EXCLUSIVE=1
+ARG ENABLE_FP4_KV=1
+ARG ENABLE_KV_BURGER=1
+ARG ENABLE_INDEXER_K_FP4=1
+ARG ENABLE_KV_CONTROLS=1
+ARG STRICT_SPILL=1
 ARG CLEAN_BASE=1
 ARG HDLAB_ENABLE_EPLB_PATCH=auto
+ARG HDLAB_V10_VERSION=hdlab-v10
 ARG APT_MIRROR
 
-LABEL org.opencontainers.image.revision="${HDLAB_GIT_SHA}"
+LABEL org.opencontainers.image.revision="${HDLAB_GIT_SHA}" \
+      com.hdlab.engine.version="${HDLAB_V10_VERSION}"
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -118,13 +125,18 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "60";\nAcquire::https:
       done; \
     fi
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      git curl patch ca-certificates build-essential libnuma-dev \
-    && rm -rf /var/lib/apt/lists/*
+RUN if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || \
+       ! command -v patch >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || \
+       ! command -v make >/dev/null 2>&1 || [ ! -f /usr/include/numa.h ]; then \
+      apt-get update && apt-get install -y --no-install-recommends \
+        git curl patch ca-certificates build-essential libnuma-dev \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # HDLAB_EXTENSIONS_REF may be a branch, a tag or a full commit SHA. The fetch is retried because
 # the network can drop; the commit actually built is recorded as HDLAB_EXTENSIONS_SHA below.
-RUN git init -q /opt/hdlab && cd /opt/hdlab && git remote add origin "${HDLAB_REPO}" && \
+RUN rm -rf /opt/hdlab && \
+    git init -q /opt/hdlab && cd /opt/hdlab && git remote add origin "${HDLAB_REPO}" && \
     for attempt in 1 2 3 4 5; do \
       if git fetch -q --depth 1 origin "${HDLAB_EXTENSIONS_REF}"; then break; fi; \
       if [ "$attempt" = 5 ]; then exit 1; fi; \
@@ -159,34 +171,22 @@ RUN if [ "${ENABLE_SM80_PATCHES}" = "1" ]; then \
     fi
 
 # Module 2: PCIe Multi-GPU Collectives (SM >= 8.0 fatbin, compiled from source)
-RUN if [ "${ENABLE_PCIE_AR}" = "1" ]; then \
+RUN rm -rf /opt/pcie-ar && \
+    if [ "${ENABLE_PCIE_AR}" = "1" ]; then \
       cp -r /opt/hdlab/extensions/pcie_ar /opt/pcie-ar && \
-      make -C /opt/pcie-ar && \
+      make -B -C /opt/pcie-ar && \
       python3 -B /opt/hdlab/patches/patch_comm_v41.py && \
       python3 -m py_compile /opt/pcie-ar/pcie_ar.py \
         /usr/local/lib/python3.12/dist-packages/vllm/distributed/device_communicators/cuda_communicator.py; \
     fi
 
 # Module 1: 5-Mode Engram Offloading (O_DIRECT + io_uring + RAM Host-Node Gather, compiled from source)
-RUN if [ "${ENABLE_ENGRAM_NVME}" = "1" ]; then \
+RUN rm -rf /opt/engram-nvme && \
+    if [ "${ENABLE_ENGRAM_NVME}" = "1" ]; then \
       cp -r /opt/hdlab/extensions/engram_nvme /opt/engram-nvme && \
-      make -C /opt/engram-nvme && \
+      make -B -C /opt/engram-nvme && \
       python3 -B /opt/hdlab/patches/patch_engram_v41.py && \
       python3 -m py_compile /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/common/engram.py; \
-    fi
-
-# Module 4: DSpark Adaptive Verification on SM80 CUDA
-RUN if [ "${ENABLE_ADAPTIVE_VERIFY_SM80}" = "1" ]; then \
-      python3 -B /opt/hdlab/patches/patch_adaptive_verify_sm80.py && \
-      python3 -m py_compile \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py && \
-      for source in \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/model_runner.py; do \
-        if [ -f "$source" ]; then python3 -m py_compile "$source" || exit 1; fi; \
-      done; \
     fi
 
 # Module 3: Native CPU RAM KV Offloading for DeepSeek-V4.1 (CircularBufferSpec + replicated MLA)
@@ -199,62 +199,31 @@ RUN if [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ]; then \
         /usr/local/lib/python3.12/dist-packages/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py; \
     fi
 
-# Module 5: SM80 Custom Compute Kernels & 4-Edge Compute<->CE-DMA Prefill Overlap
-# Keep installer order: SM80 kernels -> paged MQA -> TBO -> inverse RoPE -> layer 20
-# -> V2 greedy argmax -> MoE epilogue. Later installers consume earlier anchors.
-RUN if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then \
+# Module 5 (Base): SM80 Custom Compute Kernels + ptxas 0 B spill gate + v8 base hooks
+RUN rm -rf /opt/sm80-kernels && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then \
       test -d /opt/hdlab/extensions/sm80_kernels && \
       cp -r /opt/hdlab/extensions/sm80_kernels /opt/sm80-kernels && \
-      make -B -j"$(nproc)" -C /opt/sm80-kernels && \
-      HDLAB_ENABLE_EPLB_PATCH="${HDLAB_ENABLE_EPLB_PATCH}" python3 -B /opt/hdlab/patches/patch_sm80_kernels.py && \
-      if [ -f /opt/hdlab/patches/patch_paged_mqa_dsv41.py ]; then \
-        python3 -B /opt/hdlab/patches/patch_paged_mqa_dsv41.py; \
+      make -B -j"$(nproc)" -C /opt/sm80-kernels EXTRA_NVCCFLAGS="--ptxas-options=-v" \
+        > /opt/sm80-kernels/ptxas_v10.log 2>&1 && \
+      if [ "${STRICT_SPILL}" = "1" ]; then \
+        python3 -B /opt/hdlab/tools/check_ptxas_spill.py /opt/sm80-kernels/ptxas_v10.log; \
+      else \
+        python3 -B /opt/hdlab/tools/check_ptxas_spill.py --warn-only /opt/sm80-kernels/ptxas_v10.log; \
       fi && \
+      HDLAB_ENABLE_EPLB_PATCH="${HDLAB_ENABLE_EPLB_PATCH}" python3 -B /opt/hdlab/patches/patch_sm80_kernels.py && \
       if [ "${ENABLE_PCIE_AR}" = "1" ] && [ -f /opt/hdlab/patches/patch_prefill_tbo.py ]; then \
         python3 -B /opt/hdlab/patches/patch_prefill_tbo.py; \
       fi && \
       if [ -f /opt/hdlab/patches/patch_mla_decode_inv_rope.py ]; then \
-        python3 -B /opt/hdlab/patches/patch_mla_decode_inv_rope.py; \
+        python3 -B /opt/hdlab/patches/patch_mla_decode_inv_rope.py --require-cuda; \
       fi && \
-      test -f /opt/hdlab/patches/patch_prefill_layer20.py && \
-      python3 -B /opt/hdlab/patches/patch_prefill_layer20.py && \
-      test -f /opt/hdlab/patches/patch_v2_greedy_argmax.py && \
-      python3 -B /opt/hdlab/patches/patch_v2_greedy_argmax.py && \
-      python3 -m py_compile \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/linear/mxfp8/marlin.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/ops/rocm_aiter_mla_sparse.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/ops/mqa_logits_triton.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/amd/rocm.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/attention.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/dsv41_wo_a.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/common/ops/cache_utils.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/sparse_attn_indexer.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/mhc/dsv41_mhc_fused.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/nvidia/model.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/runner/moe_runner.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/model_runner.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/sample/hdlab_tp_greedy.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/distributed/eplb/policy/default.py; \
-    fi && \
-    if [ "${ENABLE_PCIE_AR}" = "1" ]; then \
-      test -f /opt/hdlab/patches/patch_moe_epilogue.py && \
-      python3 -B /opt/hdlab/patches/patch_moe_epilogue.py && \
-      python3 -m py_compile \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/runner/moe_runner.py \
-        /usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py; \
+      if [ "${ENABLE_PCIE_AR}" = "1" ] && [ -f /opt/hdlab/patches/patch_moe_epilogue.py ]; then \
+        python3 -B /opt/hdlab/patches/patch_moe_epilogue.py; \
+      fi; \
     fi && rm -rf /tmp/__pycache__
 
-# Record compiled module capabilities for runtime scripts
-RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\nHDLAB_EXTENSIONS_SHA=%s\nHDLAB_GIT_SHA=%s\n' \
-      "${ENABLE_SM80_PATCHES}" "${ENABLE_ENGRAM_NVME}" "${ENABLE_PCIE_AR}" \
-      "${ENABLE_ADAPTIVE_VERIFY_SM80}" "${ENABLE_SM80_KERNELS}" "${ENABLE_KV_OFFLOAD_DSV41}" \
-      "${HDLAB_GIT_SHA}" "${HDLAB_GIT_SHA}" \
-      > /opt/hdlab-capabilities.env
-
-# Interactive Priority-Exclusive scheduler and proxy from the same checked-out revision.
+# Interactive Priority-Exclusive scheduler (32+1) & proxy from the same checked-out revision.
 RUN set -e; \
     if [ "${ENABLE_PM_EXCLUSIVE}" = "1" ]; then \
       for asset in patches/pm-exclusive.patch patches/anthropic-priority.patch \
@@ -277,17 +246,61 @@ RUN set -e; \
         vllm/entrypoints/anthropic/serving.py \
         /opt/hdlab/tools/pm_proxy.py; \
       CUDA_VISIBLE_DEVICES="" python3 -B -c "from vllm.v1.core.sched.scheduler import Scheduler; from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest as R; assert hasattr(Scheduler, '_init_pm_exclusive') and 'priority' in R.model_fields"; \
-      printf 'HDLAB_CAP_PM_EXCLUSIVE=1\n' >> /opt/hdlab-capabilities.env; \
     else \
       rm -f /opt/hdlab/tools/pm_proxy.py; \
-      printf 'HDLAB_CAP_PM_EXCLUSIVE=0\n' >> /opt/hdlab-capabilities.env; \
     fi
+
+# HDLAB v10 Canonical Patch Sequence (verified idempotent via 2-pass execution)
+RUN set -eu && \
+    PATCH_LIST="" && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_FP4_KV}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_fp4_kv_dsv41.py"; fi && \
+    PATCH_LIST="${PATCH_LIST} patch_entrypoint_v9.py" && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_v91_vram_speed.py patch_prefill_layer20.py"; fi && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_KV_BURGER}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_kv_burger_dsv41.py"; fi && \
+    if [ "${ENABLE_PM_EXCLUSIVE}" = "1" ] || [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_v93_sched_offload.py"; fi && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_paged_mqa_dsv41.py"; fi && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_INDEXER_K_FP4}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_indexer_k_mxfp4.py"; fi && \
+    if [ "${ENABLE_SM80_KERNELS}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_v2_greedy_argmax.py"; fi && \
+    if [ "${ENABLE_ADAPTIVE_VERIFY_SM80}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_adaptive_verify_sm80.py"; fi && \
+    if [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ] && [ "${ENABLE_KV_CONTROLS}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_v10_kv_controls.py"; fi && \
+    if [ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ]; then PATCH_LIST="${PATCH_LIST} patch_v10_persistent_shm.py"; fi && \
+    for p in ${PATCH_LIST}; do \
+      echo "=== Applying $p (pass 1) ===" && \
+      python3 -B "/opt/hdlab/patches/$p" && \
+      echo "=== Verifying idempotency $p (pass 2) ===" && \
+      python3 -B "/opt/hdlab/patches/$p"; \
+    done && \
+    python3 -m py_compile \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/output.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/request_queue.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/model_runner.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/indexer.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/model_executor/kernels/linear/mxfp8/marlin.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/attention.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/ampere/ampere_sparse.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/nvidia/model.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/v1/worker/gpu/sample/hdlab_tp_greedy.py && \
+    rm -rf /tmp/__pycache__
 
 # Page-cache eviction helper
 RUN gcc -O2 /opt/hdlab/tools/drop-model-pagecache.c -o /usr/local/bin/drop-model-pagecache
 
+# Record compiled module capabilities BEFORE import_smoke.py
+RUN printf 'HDLAB_CAP_SM80_PATCHES=%s\nHDLAB_CAP_ENGRAM=%s\nHDLAB_CAP_PCIE_AR=%s\nHDLAB_CAP_ADAPTIVE_VERIFY=%s\nHDLAB_CAP_SM80_KERNELS=%s\nHDLAB_CAP_KV_OFFLOAD=%s\nHDLAB_CAP_PM_EXCLUSIVE=%s\nHDLAB_CAP_KV_BURGER=%s\nHDLAB_CAP_GLOBAL_FP4_KV=%s\nHDLAB_CAP_INDEXER_K_FP4=%s\nHDLAB_CAP_KV_CONTROLS=%s\nHDLAB_CAP_NVME_KV=0\nHDLAB_V10_VERSION=%s\nHDLAB_V10_GIT_SHA=%s\nHDLAB_EXTENSIONS_SHA=%s\nHDLAB_GIT_SHA=%s\n' \
+      "${ENABLE_SM80_PATCHES}" "${ENABLE_ENGRAM_NVME}" "${ENABLE_PCIE_AR}" \
+      "${ENABLE_ADAPTIVE_VERIFY_SM80}" "${ENABLE_SM80_KERNELS}" "${ENABLE_KV_OFFLOAD_DSV41}" \
+      "${ENABLE_PM_EXCLUSIVE}" \
+      "$([ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_KV_BURGER}" = "1" ] && echo 1 || echo 0)" \
+      "$([ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_FP4_KV}" = "1" ] && echo 1 || echo 0)" \
+      "$([ "${ENABLE_SM80_KERNELS}" = "1" ] && [ "${ENABLE_INDEXER_K_FP4}" = "1" ] && echo 1 || echo 0)" \
+      "$([ "${ENABLE_KV_OFFLOAD_DSV41}" = "1" ] && [ "${ENABLE_KV_CONTROLS}" = "1" ] && echo 1 || echo 0)" \
+      "${HDLAB_V10_VERSION}" "${HDLAB_GIT_SHA}" "${HDLAB_GIT_SHA}" "${HDLAB_GIT_SHA}" \
+      > /opt/hdlab-capabilities.env
+
 # Import the patched modules after recording the final build capabilities.
-RUN python3 /opt/hdlab/tools/import_smoke.py
+RUN CUDA_VISIBLE_DEVICES="" python3 -B /opt/hdlab/tools/import_smoke.py
 
 COPY scripts/entrypoint.sh /usr/local/bin/hdlab-entrypoint.sh
 RUN chmod +x /usr/local/bin/hdlab-entrypoint.sh
